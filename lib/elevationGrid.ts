@@ -2,9 +2,11 @@ import type { BoundingBox } from './overpass';
 import { fetchElevationsCoarse } from './elevation';
 import type { LatLon } from './geo';
 
-// Caps the number of elevation API calls for a single generate request
-// regardless of how large the search bounding box is.
-const MAX_GRID_POINTS = 2500;
+// Caps the number of elevation API calls for a single generate request regardless of
+// how large the search bounding box is. Kept low enough (at Open-Meteo's 100-point
+// batch size) that one grid fetch stays comfortably under its ~15-20 requests/minute
+// rate limit — hilliness detection doesn't need much finer resolution than this.
+const MAX_GRID_POINTS = 1200;
 
 export interface ElevationGrid {
   elevationAt(point: LatLon): number;

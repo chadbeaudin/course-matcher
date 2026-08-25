@@ -81,7 +81,7 @@ describe('fetchElevationsCoarse', () => {
 
     await fetchElevationsCoarse(manyPoints);
 
-    // 1200 points at a 500-point batch size is 3 requests; parallel means more than 1 in flight at once.
+    // 1200 points at a 100-point batch size is 12 requests; parallel means more than 1 in flight at once.
     expect(maxConcurrentCalls).toBeGreaterThan(1);
   });
 });

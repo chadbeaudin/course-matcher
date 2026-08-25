@@ -33,6 +33,29 @@ const MAX_TOUR_LEGS = 12;
 // Roads wind, so the ride home is longer than the straight line back; used to decide
 // when the tour has enough distance banked to start heading for the finish.
 const ROAD_WINDING_FACTOR = 1.35;
+// Candidates are independent, so score them concurrently rather than one at a time —
+// but each candidate's elevation fetch already sends its own requests to Open Topo
+// Data (rate-limit sensitive, hence capped at 1 in flight there), so scoring too many
+// candidates at once multiplies that provider's total concurrent load and can trip its
+// rate limit. This keeps overlap modest while still cutting wall-clock time well below
+// the fully-sequential sum.
+const MAX_CONCURRENT_CANDIDATE_SCORING = 2;
+
+/** Runs `fn` over `items`, at most `maxConcurrent` at a time, preserving result order. */
+async function mapWithConcurrency<T, R>(items: T[], maxConcurrent: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const i = nextIndex++;
+      results[i] = await fn(items[i]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(maxConcurrent, items.length) }, worker));
+  return results;
+}
 
 export interface GenerateOptions {
   start: LatLon;
@@ -59,6 +82,14 @@ export interface RouteCandidate {
   bearingDeg: number;
   /** Lower is better: relative distance error + relative elevation-gain error, based on matchedStats. */
   score: number;
+}
+
+/** What `/api/generate` actually sends the client — a trimmed subset of RouteCandidate's fields, since the full shape duplicates `points` across `stats`/`matchedStats` and includes server-only-scoring fields the UI never reads. */
+export interface ClientRouteCandidate {
+  points: TrackPoint[];
+  stats: { distanceKm: number };
+  matchedStats: { distanceKm: number; elevationGainM: number; profile: ProfilePoint[] };
+  approachDistanceKm: number;
 }
 
 interface RawCandidate {
@@ -133,45 +164,48 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
   });
   const toScore = withinTolerance.length > 0 ? withinTolerance : rawCandidates;
 
-  const scored: RouteCandidate[] = [];
-  for (const candidate of toScore) {
-    const elevations = await fetchElevations(candidate.fullPoints);
-    const trackPoints: TrackPoint[] = candidate.fullPoints.map((p, i) => ({
-      lat: p.lat,
-      lon: p.lon,
-      ele: elevations[i] ?? 0,
-    }));
-    const stats = computeRouteStats(trackPoints);
+  const scored: RouteCandidate[] = await mapWithConcurrency(
+    toScore,
+    MAX_CONCURRENT_CANDIDATE_SCORING,
+    async (candidate): Promise<RouteCandidate> => {
+      const elevations = await fetchElevations(candidate.fullPoints);
+      const trackPoints: TrackPoint[] = candidate.fullPoints.map((p, i) => ({
+        lat: p.lat,
+        lon: p.lon,
+        ele: elevations[i] ?? 0,
+      }));
+      const stats = computeRouteStats(trackPoints);
 
-    const matchedStartIdx = candidate.approachPointCount > 0 ? candidate.approachPointCount - 1 : 0;
-    const matchedTrackPoints = trackPoints.slice(matchedStartIdx, matchedStartIdx + candidate.matchedPointCount);
-    const matchedStats = computeRouteStats(matchedTrackPoints);
+      const matchedStartIdx = candidate.approachPointCount > 0 ? candidate.approachPointCount - 1 : 0;
+      const matchedTrackPoints = trackPoints.slice(matchedStartIdx, matchedStartIdx + candidate.matchedPointCount);
+      const matchedStats = computeRouteStats(matchedTrackPoints);
 
-    const distanceError = relativeDistanceError(matchedStats.distanceKm, targetDistanceKm);
-    const elevationError =
-      targetElevationGainM > 0
-        ? Math.abs(matchedStats.elevationGainM - targetElevationGainM) / targetElevationGainM
+      const distanceError = relativeDistanceError(matchedStats.distanceKm, targetDistanceKm);
+      const elevationError =
+        targetElevationGainM > 0
+          ? Math.abs(matchedStats.elevationGainM - targetElevationGainM) / targetElevationGainM
+          : 0;
+      // Two routes can match total distance/elevation gain closely while climbing at
+      // completely different points along the way — penalize that mismatch too, so
+      // the recommended candidate is the one that actually tracks the target's climbs.
+      const shapeError = targetProfile ? profileShapeError(matchedStats.profile, targetProfile) * SHAPE_ERROR_WEIGHT : 0;
+      // Totals alone can't tell a few long steady climbs from many short steep ones —
+      // compare the climbs themselves, which is what makes the ride train like the race.
+      const climbError = targetProfile
+        ? climbProfileError(matchedStats.profile, targetProfile) * CLIMB_ERROR_WEIGHT
         : 0;
-    // Two routes can match total distance/elevation gain closely while climbing at
-    // completely different points along the way — penalize that mismatch too, so
-    // the recommended candidate is the one that actually tracks the target's climbs.
-    const shapeError = targetProfile ? profileShapeError(matchedStats.profile, targetProfile) * SHAPE_ERROR_WEIGHT : 0;
-    // Totals alone can't tell a few long steady climbs from many short steep ones —
-    // compare the climbs themselves, which is what makes the ride train like the race.
-    const climbError = targetProfile
-      ? climbProfileError(matchedStats.profile, targetProfile) * CLIMB_ERROR_WEIGHT
-      : 0;
 
-    scored.push({
-      points: trackPoints,
-      stats,
-      matchedStats,
-      approachDistanceKm: candidate.approachDistanceKm,
-      matchedRange: { start: matchedStartIdx, end: matchedStartIdx + candidate.matchedPointCount },
-      bearingDeg: candidate.bearingDeg,
-      score: distanceError + elevationError + shapeError + climbError,
-    });
-  }
+      return {
+        points: trackPoints,
+        stats,
+        matchedStats,
+        approachDistanceKm: candidate.approachDistanceKm,
+        matchedRange: { start: matchedStartIdx, end: matchedStartIdx + candidate.matchedPointCount },
+        bearingDeg: candidate.bearingDeg,
+        score: distanceError + elevationError + shapeError + climbError,
+      };
+    }
+  );
 
   scored.sort((a, b) => a.score - b.score);
   return dedupeSimilar(scored).slice(0, candidateCount);
