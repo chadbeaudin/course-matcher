@@ -1,6 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { generateCandidateRoutes } from '@/lib/routeGenerator';
+import { generateCandidateRoutes, type RouteCandidate, type ClientRouteCandidate } from '@/lib/routeGenerator';
 import type { ProfilePoint } from '@/lib/gpx';
+
+// The full RouteCandidate carries fields the UI never reads (stats.points/profile,
+// matchedStats.points, matchedRange, bearingDeg, score) that duplicate the top-level
+// `points` array — sending them roughly doubled/tripled response size for no benefit.
+function toClientCandidate(candidate: RouteCandidate): ClientRouteCandidate {
+  return {
+    points: candidate.points,
+    stats: { distanceKm: candidate.stats.distanceKm },
+    matchedStats: {
+      distanceKm: candidate.matchedStats.distanceKm,
+      elevationGainM: candidate.matchedStats.elevationGainM,
+      profile: candidate.matchedStats.profile,
+    },
+    approachDistanceKm: candidate.approachDistanceKm,
+  };
+}
 
 interface GenerateRequestBody {
   startLat: number;
@@ -56,7 +72,7 @@ export async function POST(request: NextRequest) {
       approachDistanceKm: body.approachDistanceKm,
       targetProfile: body.targetProfile,
     });
-    return NextResponse.json({ candidates });
+    return NextResponse.json({ candidates: candidates.map(toClientCandidate) });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Route generation failed';
     return NextResponse.json({ error: message }, { status: 502 });

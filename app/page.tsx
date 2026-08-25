@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { parseGpx, computeRouteStats, type RouteStats, type TrackPoint } from '@/lib/gpx';
-import type { RouteCandidate } from '@/lib/routeGenerator';
+import type { ClientRouteCandidate } from '@/lib/routeGenerator';
 import {
   type UnitSystem,
   detectDefaultUnitSystem,
@@ -48,7 +48,7 @@ export default function Home() {
   const [approachInput, setApproachInput] = useState('0');
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
-  const [candidates, setCandidates] = useState<RouteCandidate[] | null>(null);
+  const [candidates, setCandidates] = useState<ClientRouteCandidate[] | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [hoveredRouteIndex, setHoveredRouteIndex] = useState<number | null>(null);
   const [pinnedRouteIndex, setPinnedRouteIndex] = useState<number | null>(null);
@@ -425,7 +425,7 @@ function RouteSelectionScreen({
   theme,
   onToggleTheme,
 }: {
-  candidates: RouteCandidate[];
+  candidates: ClientRouteCandidate[];
   stats: RouteStats;
   unitSystem: UnitSystem;
   mapCenter: [number, number];
@@ -557,7 +557,7 @@ function RouteDetailScreen({
   isRwgpsUploading,
   rwgpsError,
 }: {
-  candidate: RouteCandidate;
+  candidate: ClientRouteCandidate;
   stats: RouteStats;
   unitSystem: UnitSystem;
   mapCenter: [number, number];
