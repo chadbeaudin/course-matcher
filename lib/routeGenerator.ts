@@ -9,9 +9,9 @@ import {
   type MatchScore,
   type RideSignature,
 } from './match';
-import { fetchOsmWays } from './overpass';
+import { fetchOsmWays, type OSMWay } from './overpass';
 import { RoadNetwork, edgeOf, reverseOf, type Arc, type RideType } from './roadNetwork';
-import { loadTerrain } from './terrain';
+import { loadTerrain, type ElevationAt } from './terrain';
 
 // Roads wind, so a loop's road distance is longer than the circle its waypoints sit on.
 const ROAD_WINDING_FACTOR = 1.3;
@@ -22,13 +22,16 @@ const MIN_REACH_KM = 3;
 const MAX_REACH_KM = 24;
 
 const MAX_RACE_KM = 300;
-// Straight-line distances to try for the ride to the course, as shares of its limit, until
-// one is within the limit by road.
-const APPROACH_REACHES = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2];
+export const MAX_APPROACH_KM = 50;
+// Start near 1 / ROAD_WINDING_FACTOR so straight-line probes skip unreachable 0.8-0.9 fractions on winding roads.
+const HIGH_APPROACH_REACHES = [0.8, 0.9];
+const LOW_APPROACH_REACHES = [0.6, 0.5, 0.4, 0.3, 0.2];
+const INITIAL_APPROACH_REACH = 0.7;
 
 const SEARCH_DIRECTIONS = 8;
 const ROUNDS_PER_DIRECTION = 1500;
 const SEARCH_BUDGET_MS = 12000;
+const PROGRESS_INTERVAL_MS = 150;
 const INITIAL_WAYPOINTS = 4;
 const MAX_WAYPOINTS = 12;
 const SUMMIT_OR_VALLEY_CHANCE = 0.4;
@@ -56,12 +59,9 @@ export interface GenerateOptions {
   start: LatLon;
   raceProfile: { distanceKm: number; elevationM: number }[];
   rideType: RideType;
-  /** The furthest to ride from the start before the matched course begins (e.g. to clear a city). */
   approachDistanceKm?: number;
   candidateCount?: number;
-  /** Varies the search, so asking again turns up different routes. */
   seed?: number;
-  /** Caps search time on slow servers; without a cap, a seed always finds the same routes. */
   searchBudgetMs?: number;
   onProgress?: (progress: GenerateProgress) => void;
   signal?: AbortSignal;
@@ -69,17 +69,13 @@ export interface GenerateOptions {
 
 export interface GenerateProgress {
   stage: 'roads' | 'terrain' | 'search';
-  /** 0-1 through the current stage, when known. */
   fraction?: number;
 }
 
 export interface RouteCandidate {
-  /** Full ride: approach out + matched course + approach back. */
   points: TrackPoint[];
-  /** Index range within `points` covering just the matched course. */
   matchedRange: { start: number; end: number };
   totalDistanceKm: number;
-  /** Distance and gain of the matched course only, excluding the approach legs. */
   matchedDistanceKm: number;
   matchedElevationGainM: number;
   approachDistanceKm: number;
@@ -94,8 +90,36 @@ interface Loop {
   energy: number;
 }
 
+interface ApproachPlan {
+  bearing: number;
+  anchor: number;
+  outArcs: Arc[];
+  backArcs: Arc[];
+}
+
+// Reusing the built graph across retries ("Find different routes") stays tied to the Overpass cache lifetime.
+const networkCache = new WeakMap<OSMWay[], Map<RideType, { elevationAt: ElevationAt; network: RoadNetwork }>>();
+
+function getOrBuildNetwork(ways: OSMWay[], rideType: RideType, elevationAt: ElevationAt): RoadNetwork {
+  let byType = networkCache.get(ways);
+  const cached = byType?.get(rideType);
+  if (cached && cached.elevationAt === elevationAt) return cached.network;
+
+  const network = RoadNetwork.fromWays(ways, rideType, elevationAt);
+  if (!byType) {
+    byType = new Map();
+    networkCache.set(ways, byType);
+  }
+  byType.set(rideType, { elevationAt, network });
+  return network;
+}
+
 export async function generateCandidateRoutes(options: GenerateOptions): Promise<RouteCandidate[]> {
   const { start, raceProfile, rideType, approachDistanceKm = 0, candidateCount = 3, onProgress, signal } = options;
+  signal?.throwIfAborted();
+  if (approachDistanceKm < 0 || approachDistanceKm > MAX_APPROACH_KM) {
+    throw new Error(`Max ride to the course must be between 0 and ${MAX_APPROACH_KM} km.`);
+  }
   const race = signatureOfProfile(raceProfile);
   const random = seededRandom(options.seed ?? 1);
   const searchBudgetMs = options.searchBudgetMs ?? SEARCH_BUDGET_MS;
@@ -107,35 +131,37 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
   const bbox = boundingBox(start, reachKm + approachDistanceKm);
 
   onProgress?.({ stage: 'roads' });
-  const terrainLoading = loadTerrain(boundingBox(start, reachKm + approachDistanceKm + 2));
+  const terrainLoading = loadTerrain(boundingBox(start, reachKm + approachDistanceKm + 2), signal);
   terrainLoading.catch(() => undefined);
-  const ways = await fetchOsmWays(bbox);
+  const ways = await fetchOsmWays(bbox, signal);
+  signal?.throwIfAborted();
 
   onProgress?.({ stage: 'terrain' });
-  const network = RoadNetwork.fromWays(ways, rideType, await terrainLoading);
+  const elevationAt = await terrainLoading;
+  signal?.throwIfAborted();
+
+  const network = getOrBuildNetwork(ways, rideType, elevationAt);
   if (network.isEmpty) {
     throw new Error('No rideable roads found near the start location. Try moving the start point.');
   }
 
   const startNode = network.nearestNode(start);
   const bearingOffset = random() * 360;
-  const approaches = Array.from({ length: SEARCH_DIRECTIONS }, (_, i) => {
+  const approaches: ApproachPlan[] = Array.from({ length: SEARCH_DIRECTIONS }, (_, i) => {
+    signal?.throwIfAborted();
     const bearing = bearingOffset + (360 / SEARCH_DIRECTIONS) * i;
-    const anchor =
-      approachDistanceKm > 0
-        ? courseStart(network, startNode, approachDistanceKm, bearing)
-        : startNode;
-    return { bearing, anchor };
+    if (approachDistanceKm <= 0) return { bearing, anchor: startNode, outArcs: [], backArcs: [] };
+    return { bearing, ...courseStart(network, startNode, approachDistanceKm, bearing, signal) };
   });
 
-  const found: { loop: Loop; anchor: number }[] = [];
-  for (const [i, { bearing, anchor }] of approaches.entries()) {
-    const search = new LoopSearch(network, race, anchor, random);
-    const loop = await search.run(bearing, searchBudgetMs / SEARCH_DIRECTIONS, (fraction) => {
+  const found: { loop: Loop; plan: ApproachPlan }[] = [];
+  for (const [i, plan] of approaches.entries()) {
+    const search = new LoopSearch(network, race, plan.anchor, random);
+    const loop = await search.run(plan.bearing, searchBudgetMs / SEARCH_DIRECTIONS, (fraction) => {
       signal?.throwIfAborted();
       onProgress?.({ stage: 'search', fraction: (i + fraction) / SEARCH_DIRECTIONS });
     });
-    if (loop) found.push({ loop, anchor });
+    if (loop) found.push({ loop, plan });
   }
   if (found.length === 0) {
     throw new Error('Could not build a loop from this start location. Try moving the start point.');
@@ -150,24 +176,53 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
     }
   }
   return chosen
-    .map(({ loop, anchor }) => toCandidate(network, startNode, anchor, loop))
+    .map(({ loop, plan }) => toCandidate(network, plan, loop))
     .sort((a, b) => b.match.overall - a.match.overall);
 }
 
-/** Where the course could begin in a given direction: as far out as the limit allows by road. */
-function courseStart(network: RoadNetwork, startNode: number, maxKm: number, bearing: number): number {
-  for (const reach of APPROACH_REACHES) {
-    const node = network.nearestNode(destinationPoint(network.nodePosition(startNode), maxKm * reach, bearing));
-    const outKm = trackLengthKm(network, network.findPath(startNode, node));
-    const backKm = trackLengthKm(network, network.findPath(node, startNode));
-    if (Math.max(outKm, backKm) <= maxKm) return node;
+function courseStart(
+  network: RoadNetwork,
+  startNode: number,
+  maxKm: number,
+  bearing: number,
+  signal?: AbortSignal
+): Omit<ApproachPlan, 'bearing'> {
+  const origin = network.nodePosition(startNode);
+  const tried = new Set<number>([startNode]);
+
+  const tryReach = (reach: number): Omit<ApproachPlan, 'bearing'> | null => {
+    signal?.throwIfAborted();
+    const node = network.nearestNode(destinationPoint(origin, maxKm * reach, bearing));
+    if (tried.has(node)) return null;
+    tried.add(node);
+
+    const outArcs = network.findPath(startNode, node);
+    if (trackLengthKm(network, outArcs) > maxKm) return null;
+
+    const backArcs = network.findPath(node, startNode);
+    if (trackLengthKm(network, backArcs) > maxKm) return null;
+
+    return { anchor: node, outArcs, backArcs };
+  };
+
+  let best = tryReach(INITIAL_APPROACH_REACH);
+  if (best) {
+    for (const reach of HIGH_APPROACH_REACHES) {
+      const farther = tryReach(reach);
+      if (farther) best = farther;
+    }
+    return best;
   }
-  return startNode;
+
+  for (const reach of LOW_APPROACH_REACHES) {
+    const candidate = tryReach(reach);
+    if (candidate) return candidate;
+  }
+  return { anchor: startNode, outArcs: [], backArcs: [] };
 }
 
-function toCandidate(network: RoadNetwork, startNode: number, anchor: number, loop: Loop): RouteCandidate {
-  const outArcs = network.findPath(startNode, anchor);
-  const backArcs = network.findPath(anchor, startNode);
+function toCandidate(network: RoadNetwork, plan: ApproachPlan, loop: Loop): RouteCandidate {
+  const { outArcs, backArcs } = plan;
   const out = network.trackFor(outArcs);
   const back = network.trackFor(backArcs);
   const matched = network.trackFor(loop.arcs);
@@ -188,24 +243,29 @@ function toCandidate(network: RoadNetwork, startNode: number, anchor: number, lo
 }
 
 function trackLengthKm(network: RoadNetwork, arcs: Arc[]): number {
-  return arcs.reduce((sum, arc) => sum + network.lengthKm(arc), 0);
+  let sum = 0;
+  for (let i = 0; i < arcs.length; i++) sum += network.lengthKm(arcs[i]);
+  return sum;
 }
 
 function sharedRoad(network: RoadNetwork, a: Loop, b: Loop): number {
-  const edgesOfB = new Set(b.arcs.map(edgeOf));
-  return trackLengthKm(network, a.arcs.filter((arc) => edgesOfB.has(edgeOf(arc)))) / a.distanceKm;
+  const edgesOfB = new Set<number>();
+  for (let i = 0; i < b.arcs.length; i++) edgesOfB.add(edgeOf(b.arcs[i]));
+  let sharedKm = 0;
+  for (let i = 0; i < a.arcs.length; i++) {
+    if (edgesOfB.has(edgeOf(a.arcs[i]))) sharedKm += network.lengthKm(a.arcs[i]);
+  }
+  return sharedKm / a.distanceKm;
 }
 
-/**
- * Finds a loop that rides like the race by simulated annealing: start from a rough circle
- * of waypoints, then repeatedly nudge, add or drop one, re-route the affected stretch on
- * real roads, and keep changes that bring the whole ride closer to the race. Occasionally
- * keeping a worse one early on is what gets it out of dead ends.
- */
 class LoopSearch {
   private waypoints: number[] = [];
   private legs: Arc[][] = [];
   private readonly usedEdges: Uint8Array;
+  private readonly riddenIn: Uint32Array;
+  private readonly evalKm: number[] = [];
+  private readonly evalEle: number[] = [];
+  private evalId = 0;
   private readonly radiusKm: number;
 
   constructor(
@@ -215,6 +275,7 @@ class LoopSearch {
     private readonly random: () => number
   ) {
     this.usedEdges = new Uint8Array(network.edgeCount);
+    this.riddenIn = new Uint32Array(network.edgeCount);
     this.radiusKm = race.distanceKm / (2 * Math.PI * ROAD_WINDING_FACTOR);
   }
 
@@ -223,12 +284,17 @@ class LoopSearch {
     let current = this.evaluate(this.legs);
     let best = current;
     const startedAt = Date.now();
+    let lastProgressAt = 0;
 
     for (let round = 0; round < ROUNDS_PER_DIRECTION; round++) {
-      const fraction = Math.max(round / ROUNDS_PER_DIRECTION, (Date.now() - startedAt) / budgetMs);
+      const now = Date.now();
+      const fraction = Math.max(round / ROUNDS_PER_DIRECTION, (now - startedAt) / budgetMs);
       if (fraction >= 1) break;
       if (round % 25 === 0) {
-        onProgress(fraction);
+        if (round === 0 || now - lastProgressAt >= PROGRESS_INTERVAL_MS) {
+          lastProgressAt = now;
+          onProgress(fraction);
+        }
         // Lets progress reach the client, and a cancellation reach us.
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
@@ -266,10 +332,16 @@ class LoopSearch {
   }
 
   private route(stops: number[], leg: number, otherLegs: Arc[][]): Arc[] {
-    const mark = (value: 0 | 1) => otherLegs.forEach((arcs) => arcs.forEach((a) => (this.usedEdges[edgeOf(a)] = value)));
-    mark(1);
-    const path = this.network.findPath(stops[leg], stops[leg + 1], this.usedEdges);
-    mark(0);
+    const { usedEdges } = this;
+    for (let i = 0; i < otherLegs.length; i++) {
+      const arcs = otherLegs[i];
+      for (let j = 0; j < arcs.length; j++) usedEdges[edgeOf(arcs[j])] = 1;
+    }
+    const path = this.network.findPath(stops[leg], stops[leg + 1], usedEdges);
+    for (let i = 0; i < otherLegs.length; i++) {
+      const arcs = otherLegs[i];
+      for (let j = 0; j < arcs.length; j++) usedEdges[edgeOf(arcs[j])] = 0;
+    }
     return path;
   }
 
@@ -308,10 +380,6 @@ class LoopSearch {
     return { waypoints, legs };
   }
 
-  /**
-   * A random junction near `node`, closer by as the search settles down. Sometimes aims for
-   * a local summit or valley floor, since hilly races need waypoints at the ends of climbs.
-   */
   private nearby(node: number, fraction: number): number {
     const center = this.network.nodePosition(node);
     const spreadKm = this.radiusKm * (0.8 * (1 - fraction) + 0.08);
@@ -320,39 +388,50 @@ class LoopSearch {
     if (this.random() > SUMMIT_OR_VALLEY_CHANCE) return pick();
 
     const direction = this.random() < 0.5 ? 1 : -1;
-    const options = Array.from({ length: SUMMIT_OR_VALLEY_SAMPLES }, pick);
-    return options.reduce((best, option) =>
-      (this.network.elevationAtNode(option) - this.network.elevationAtNode(best)) * direction > 0 ? option : best
-    );
+    let best = pick();
+    let bestEle = this.network.elevationAtNode(best);
+    for (let i = 1; i < SUMMIT_OR_VALLEY_SAMPLES; i++) {
+      const option = pick();
+      const ele = this.network.elevationAtNode(option);
+      if ((ele - bestEle) * direction > 0) {
+        best = option;
+        bestEle = ele;
+      }
+    }
+    return best;
   }
 
   private evaluate(legs: Arc[][]): Loop | null {
     const arcs = this.joinLegs(legs);
     if (arcs.length === 0) return null;
 
-    const cumulativeKm: number[] = [];
-    const elevations: number[] = [];
-    const ridden = new Set<number>();
+    const evalId = ++this.evalId;
+    const { evalKm: cumulativeKm, evalEle: elevations, riddenIn, network } = this;
+    cumulativeKm.length = 0;
+    elevations.length = 0;
     let distanceKm = 0;
     let repeatedKm = 0;
     let costKm = 0;
-    for (const arc of arcs) {
+    let turns = 0;
+
+    for (let a = 0; a < arcs.length; a++) {
+      const arc = arcs[a];
+      if (a > 0 && network.isTurn(arcs[a - 1], arc)) turns++;
       const edge = edgeOf(arc);
-      const lengthKm = this.network.lengthKm(arc);
-      const { points, cumulativeKm: edgeKm } = this.network.edgeTrack(edge);
+      const lengthKm = network.lengthKm(arc);
+      const { points, cumulativeKm: edgeKm } = network.edgeTrack(edge);
       const last = points.length - 1;
+      const reversed = (arc & 1) === 1;
       for (let i = cumulativeKm.length === 0 ? 0 : 1; i <= last; i++) {
-        const j = arc & 1 ? last - i : i;
-        cumulativeKm.push(distanceKm + (arc & 1 ? lengthKm - edgeKm[j] : edgeKm[j]));
+        const j = reversed ? last - i : i;
+        cumulativeKm.push(distanceKm + (reversed ? lengthKm - edgeKm[j] : edgeKm[j]));
         elevations.push(points[j].ele);
       }
       distanceKm += lengthKm;
-      costKm += lengthKm * this.network.costFactor(arc);
-      if (ridden.has(edge)) repeatedKm += lengthKm;
-      ridden.add(edge);
+      costKm += lengthKm * network.costFactor(arc);
+      if (riddenIn[edge] === evalId) repeatedKm += lengthKm;
+      else riddenIn[edge] = evalId;
     }
-
-    const turns = arcs.filter((arc, i) => i > 0 && this.network.isTurn(arcs[i - 1], arc)).length;
 
     const measure = measureProfile(cumulativeKm, elevations);
     const errors = compareRides(this.race, signatureOf(measure));
@@ -368,7 +447,6 @@ class LoopSearch {
     return { arcs, distanceKm, elevationGainM: measure.elevationGainM, errors, energy };
   }
 
-  /** Strings legs together, cutting the pointless there-and-back stubs left where a waypoint sits just off the route. */
   private joinLegs(legs: Arc[][]): Arc[] {
     const joined: Arc[] = [];
     for (const leg of legs) {
@@ -390,7 +468,6 @@ class LoopSearch {
   }
 }
 
-/** Small deterministic generator (mulberry32), so a given seed always searches the same way. */
 function seededRandom(seed: number): () => number {
   let state = seed >>> 0;
   return () => {

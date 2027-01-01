@@ -96,6 +96,20 @@ describe('RoadNetwork', () => {
     expect(network.nodePosition(network.nearestNode(at(-3, -3)))).toEqual({ lat: 40, lon: -105 });
   });
 
+  it('finds the true largest strongly connected component even when smaller than half the graph', () => {
+    const tinyIslands = Array.from({ length: 10 }, (_, i) =>
+      way(i + 1, [[100 + i * 2, at(i, 0)], [101 + i * 2, at(i, 1)]])
+    );
+    const mainLoop = [
+      way(50, [[500, at(20, 0)], [501, at(20, 1)]], { oneway: 'yes' }),
+      way(51, [[501, at(20, 1)], [502, at(21, 1)]], { oneway: 'yes' }),
+      way(52, [[502, at(21, 1)], [503, at(21, 0)]], { oneway: 'yes' }),
+      way(53, [[503, at(21, 0)], [500, at(20, 0)]], { oneway: 'yes' }),
+    ];
+    const network = RoadNetwork.fromWays([...tinyIslands, ...mainLoop], 'road', flat);
+    expect(network.nodePosition(network.nearestNode(at(0, 0)))).toEqual(at(20, 0));
+  });
+
   it('is empty when nothing nearby is rideable', () => {
     expect(RoadNetwork.fromWays([], 'road', flat).isEmpty).toBe(true);
   });

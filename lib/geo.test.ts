@@ -34,4 +34,13 @@ describe('boundingBox', () => {
     expect(bbox.west).toBeLessThan(center.lon);
     expect(bbox.east).toBeGreaterThan(center.lon);
   });
+
+  it('stays finite and within world bounds near the poles', () => {
+    const bbox = boundingBox({ lat: 90, lon: 179 }, 50);
+    expect(Number.isFinite(bbox.west)).toBe(true);
+    expect(Number.isFinite(bbox.east)).toBe(true);
+    expect(bbox.north).toBeLessThanOrEqual(85.0511);
+    expect(bbox.east).toBeLessThanOrEqual(180);
+    expect(bbox.west).toBeGreaterThanOrEqual(-180);
+  });
 });

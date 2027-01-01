@@ -36,16 +36,17 @@ export function destinationPoint(origin: LatLon, distanceKm: number, bearingDeg:
   return { lat: (φ2 * 180) / Math.PI, lon: (((λ2 * 180) / Math.PI + 540) % 360) - 180 };
 }
 
-/** Axis-aligned bounding box padded by radiusKm around a center point. */
+const MAX_MERCATOR_LAT = 85.0511;
+
 export function boundingBox(center: LatLon, radiusKm: number) {
-  const latDelta = radiusKm / EARTH_RADIUS_KM * (180 / Math.PI);
-  const lonDelta =
-    (radiusKm / EARTH_RADIUS_KM) * (180 / Math.PI) / Math.cos((center.lat * Math.PI) / 180);
+  const clampedLat = Math.max(-85, Math.min(85, center.lat));
+  const latDelta = (radiusKm / EARTH_RADIUS_KM) * (180 / Math.PI);
+  const lonDelta = Math.min(180, latDelta / Math.cos((clampedLat * Math.PI) / 180));
 
   return {
-    south: center.lat - latDelta,
-    north: center.lat + latDelta,
-    west: center.lon - lonDelta,
-    east: center.lon + lonDelta,
+    south: Math.max(-MAX_MERCATOR_LAT, clampedLat - latDelta),
+    north: Math.min(MAX_MERCATOR_LAT, clampedLat + latDelta),
+    west: Math.max(-180, center.lon - lonDelta),
+    east: Math.min(180, center.lon + lonDelta),
   };
 }

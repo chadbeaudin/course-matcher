@@ -212,4 +212,14 @@ describe('planning a ride', () => {
     expect(document.documentElement).toHaveClass('dark');
     expect(localStorage.getItem('course-matcher:theme')).toBe('dark');
   });
+
+  it('rejects oversized GPX files and survives corrupt saved preferences', async () => {
+    localStorage.setItem('course-matcher:preferences', '{not valid json');
+    render(<Home />);
+
+    const bigFile = new File(['x'], 'huge.gpx');
+    Object.defineProperty(bigFile, 'size', { value: 11 * 1024 * 1024 });
+    fireEvent.change(screen.getByLabelText('Race GPX file'), { target: { files: [bigFile] } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('too large');
+  });
 });

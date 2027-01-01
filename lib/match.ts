@@ -8,17 +8,13 @@ const MIN_MEANINGFUL_GAIN_M = 50;
 const MIN_MEANINGFUL_RELIEF_M = 5;
 const MIN_MEANINGFUL_GRADE_PERCENT = 0.5;
 
-/** A ride reduced to what's compared: how far, how much climbing, how steep, and where the hills fall. */
 export interface RideSignature {
   distanceKm: number;
   elevationGainM: number;
-  /** Elevation at evenly spaced fractions of the ride, centered on zero. */
   shape: number[];
-  /** Grades (%) sampled along the ride, sorted so the mix of steepness compares independent of order. */
   grades: number[];
 }
 
-/** Each is 0 for a perfect match; `distance` is signed, negative when the route is short. */
 export interface MatchErrors {
   distance: number;
   climbing: number;
@@ -26,7 +22,6 @@ export interface MatchErrors {
   shape: number;
 }
 
-/** Percentages, 100 being identical to the race. */
 export interface MatchScore {
   overall: number;
   distance: number;
@@ -35,7 +30,25 @@ export interface MatchScore {
   shape: number;
 }
 
-/** Takes a `RouteStats` profile, whose points are already evenly spaced and smoothed. */
+const raceNormsCache = new WeakMap<RideSignature, { gradeScale: number; shapeScale: number }>();
+
+function raceNorms(race: RideSignature): { gradeScale: number; shapeScale: number } {
+  const cached = raceNormsCache.get(race);
+  if (cached) return cached;
+
+  let gradeAbsSum = 0;
+  for (let i = 0; i < race.grades.length; i++) gradeAbsSum += Math.abs(race.grades[i]);
+  const gradeScale = Math.max(gradeAbsSum / race.grades.length, MIN_MEANINGFUL_GRADE_PERCENT);
+
+  let shapeSqSum = 0;
+  for (let i = 0; i < race.shape.length; i++) shapeSqSum += race.shape[i] * race.shape[i];
+  const shapeScale = Math.max(Math.sqrt(shapeSqSum / race.shape.length), MIN_MEANINGFUL_RELIEF_M);
+
+  const norms = { gradeScale, shapeScale };
+  raceNormsCache.set(race, norms);
+  return norms;
+}
+
 export function signatureOfProfile(profile: { distanceKm: number; elevationM: number }[]): RideSignature {
   const distanceKm = profile.at(-1)?.distanceKm ?? 0;
   const elevations = Float64Array.from(profile, (p) => p.elevationM);
@@ -50,46 +63,67 @@ export function signatureOfProfile(profile: { distanceKm: number; elevationM: nu
 export function signatureOf({ distanceKm, elevationGainM, elevations, stepKm }: ProfileMeasure): RideSignature {
   const last = elevations.length - 1;
   const at = (index: number) => {
-    const clamped = Math.min(last, Math.max(0, index));
-    const i = Math.floor(clamped);
-    return elevations[i] + (elevations[Math.min(last, i + 1)] - elevations[i]) * (clamped - i);
+    const clamped = index < 0 ? 0 : index > last ? last : index;
+    const i = clamped | 0;
+    const next = i < last ? i + 1 : last;
+    return elevations[i] + (elevations[next] - elevations[i]) * (clamped - i);
   };
 
   // A generated ride ends where it starts, so drop any net rise or fall a point-to-point race has.
   const netRiseM = elevations[last] - elevations[0];
-  const shape = Array.from({ length: SHAPE_BINS + 1 }, (_, i) => {
+  const shapeLen = SHAPE_BINS + 1;
+  const shape = new Array<number>(shapeLen);
+  let shapeSum = 0;
+  for (let i = 0; i < shapeLen; i++) {
     const fraction = i / SHAPE_BINS;
-    return at(fraction * last) - netRiseM * fraction;
-  });
-  const mean = shape.reduce((sum, e) => sum + e, 0) / shape.length;
+    const value = at(fraction * last) - netRiseM * fraction;
+    shape[i] = value;
+    shapeSum += value;
+  }
+  const mean = shapeSum / shapeLen;
+  for (let i = 0; i < shapeLen; i++) shape[i] -= mean;
 
   const window = stepKm > 0 ? Math.min(last, GRADE_WINDOW_KM / stepKm) : 0;
-  const grades = Array.from({ length: GRADE_SAMPLES }, (_, i) => {
-    const start = (i / (GRADE_SAMPLES - 1)) * (last - window);
-    return window > 0 ? (at(start + window) - at(start)) / (window * stepKm * 10) : 0;
-  }).sort((a, b) => a - b);
+  const gradeDivisor = window * stepKm * 10;
+  const grades = new Array<number>(GRADE_SAMPLES);
+  const span = last - window;
+  for (let i = 0; i < GRADE_SAMPLES; i++) {
+    if (window > 0) {
+      const start = (i / (GRADE_SAMPLES - 1)) * span;
+      grades[i] = (at(start + window) - at(start)) / gradeDivisor;
+    } else {
+      grades[i] = 0;
+    }
+  }
+  grades.sort((a, b) => a - b);
 
-  return { distanceKm, elevationGainM, shape: shape.map((e) => e - mean), grades };
+  return { distanceKm, elevationGainM, shape, grades };
 }
 
 export function compareRides(race: RideSignature, route: RideSignature): MatchErrors {
-  const rootMeanSquare = (values: number[]) => Math.sqrt(values.reduce((sum, v) => sum + v * v, 0) / values.length);
-  const meanAbs = (values: number[]) => values.reduce((sum, v) => sum + Math.abs(v), 0) / values.length;
+  const { gradeScale, shapeScale } = raceNorms(race);
+
+  let gradeDiffSum = 0;
+  const gradeCount = race.grades.length;
+  for (let i = 0; i < gradeCount; i++) {
+    gradeDiffSum += Math.abs(race.grades[i] - route.grades[i]);
+  }
+
+  let shapeDiffSqSum = 0;
+  const shapeCount = race.shape.length;
+  for (let i = 0; i < shapeCount; i++) {
+    const diff = race.shape[i] - route.shape[i];
+    shapeDiffSqSum += diff * diff;
+  }
 
   return {
     distance: (route.distanceKm - race.distanceKm) / race.distanceKm,
     climbing:
       Math.abs(route.elevationGainM - race.elevationGainM) / Math.max(race.elevationGainM, MIN_MEANINGFUL_GAIN_M),
-    steepness:
-      meanAbs(race.grades.map((g, i) => g - route.grades[i])) /
-      Math.max(meanAbs(race.grades), MIN_MEANINGFUL_GRADE_PERCENT),
+    steepness: gradeDiffSum / gradeCount / gradeScale,
     // Capped at "no resemblance", so a mountain with its summit in the wrong place isn't
     // judged a worse stand-in for a hilly race than a flat route.
-    shape: Math.min(
-      1,
-      rootMeanSquare(race.shape.map((e, i) => e - route.shape[i])) /
-        Math.max(rootMeanSquare(race.shape), MIN_MEANINGFUL_RELIEF_M)
-    ),
+    shape: Math.min(1, Math.sqrt(shapeDiffSqSum / shapeCount) / shapeScale),
   };
 }
 

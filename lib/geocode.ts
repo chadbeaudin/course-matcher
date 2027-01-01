@@ -4,14 +4,26 @@ export interface Place extends LatLon {
   name: string;
 }
 
-/** Looks up an address or place name with OpenStreetMap's Nominatim. */
+const SEARCH_TIMEOUT_MS = 10_000;
+
 export async function searchPlaces(query: string): Promise<Place[]> {
-  const params = new URLSearchParams({ format: 'jsonv2', limit: '5', q: query });
-  const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`);
+  const params = new URLSearchParams({ q: query });
+  const init: RequestInit =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? { signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) }
+      : {};
+  const response = await fetch(`/api/geocode?${params}`, init);
   if (!response.ok) throw new Error('Address search is unavailable right now.');
-  const results = (await response.json()) as { lat: string; lon: string; display_name: string }[];
-  // One place is often mapped several times over (the building, the station, the platform).
-  return results
-    .filter((r, i) => results.findIndex((other) => other.display_name === r.display_name) === i)
-    .map((r) => ({ lat: Number(r.lat), lon: Number(r.lon), name: r.display_name }));
+  const results: unknown = await response.json();
+  if (!Array.isArray(results)) throw new Error('Address search is unavailable right now.');
+  return results.filter(
+    (r): r is Place =>
+      typeof r === 'object' &&
+      r !== null &&
+      typeof r.name === 'string' &&
+      typeof r.lat === 'number' &&
+      Number.isFinite(r.lat) &&
+      typeof r.lon === 'number' &&
+      Number.isFinite(r.lon)
+  );
 }

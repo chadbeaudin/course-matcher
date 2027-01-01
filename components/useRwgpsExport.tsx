@@ -14,8 +14,13 @@ export function useRwgpsExport({ points, defaultName }: { points: TrackPoint[] |
   const [routeUrl, setRouteUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem('rwgps_settings');
-    setAccessToken(saved ? JSON.parse(saved)?.accessToken ?? null : null);
+    try {
+      const saved = localStorage.getItem('rwgps_settings');
+      const token = saved ? JSON.parse(saved)?.accessToken : null;
+      setAccessToken(typeof token === 'string' && token.length > 0 ? token : null);
+    } catch {
+      setAccessToken(null);
+    }
   }, []);
 
   async function upload(name: string) {

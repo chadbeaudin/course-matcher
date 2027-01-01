@@ -26,7 +26,11 @@ export async function requestRoutes(
     body: JSON.stringify(request),
     signal,
   });
-  if (!response.ok || !response.body) throw new Error('Route generation failed. Please try again.');
+  if (!response.ok || !response.body) {
+    const body = await response.json().catch(() => null);
+    const message = typeof body?.error === 'string' ? body.error : 'Route generation failed. Please try again.';
+    throw new Error(message);
+  }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

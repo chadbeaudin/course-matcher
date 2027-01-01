@@ -3,7 +3,6 @@ import type { TrackPoint } from './gpx';
 import type { OSMWay } from './overpass';
 import type { ElevationAt } from './terrain';
 
-/** Which surfaces to favor: pavement, either one equally, or gravel. */
 export type RideType = 'road' | 'mixed' | 'gravel';
 
 export const isRideType = (value: unknown): value is RideType =>
@@ -23,7 +22,8 @@ const STRAIGHT_ON_ALIGNMENT = Math.cos((TURN_ANGLE_DEGREES * Math.PI) / 180);
 // Far enough along a road to read its direction past the curve of the junction itself.
 const HEADING_SAMPLE_KM = 0.02;
 const CELL_KM = 0.5;
-const MAX_NETWORK_PROBES = 40;
+const CELL_KEY_OFFSET = 524_288;
+const CELL_KEY_STRIDE = 1_048_576;
 
 const UNPAVED_SURFACE =
   /^(unpaved|gravel|fine_gravel|compacted|dirt|ground|earth|grass|sand|mud|pebblestone|rock|woodchips)/;
@@ -45,9 +45,7 @@ const ROAD_COST: Record<RideType, Record<string, number>> = {
 };
 
 interface RoadRules {
-  /** How undesirable a km of this road is; 1 is ideal. */
   costFactor: number;
-  /** 1 or -1 when bikes may only travel with or against the way's drawn direction. */
   oneWay: 0 | 1 | -1;
 }
 
@@ -86,16 +84,13 @@ interface RoadEdge {
 
 export interface EdgeTrack {
   points: TrackPoint[];
-  /** Distance from the edge's start to each point. */
   cumulativeKm: number[];
 }
 
-/** An edge ridden in one direction: `edge * 2`, plus 1 when ridden end-to-start. */
 export type Arc = number;
 export const edgeOf = (arc: Arc): number => arc >> 1;
 export const reverseOf = (arc: Arc): Arc => arc ^ 1;
 
-/** Rideable roads as a graph of junctions, limited to the part where every junction can reach every other. */
 export class RoadNetwork {
   private readonly nodeCount: number;
   private readonly kmPerLonDegree: number;
@@ -105,14 +100,14 @@ export class RoadNetwork {
   private readonly arcs: Int32Array;
   private readonly arcHeads: Int32Array;
   private readonly arcCosts: Float64Array;
-  /** Unit vectors pointing into each arc from its tail, as x, y pairs. */
   private readonly headings: Float32Array;
-  private readonly cells = new Map<string, number[]>();
+  private readonly cells = new Map<number, number[]>();
   private readonly tracks = new Map<number, EdgeTrack>();
 
   private readonly bestCost: Float64Array;
   private readonly arrivedBy: Int32Array;
   private readonly seenIn: Uint32Array;
+  private readonly queue = new MinQueue();
   private searchId = 0;
 
   private constructor(
@@ -136,10 +131,11 @@ export class RoadNetwork {
     this.arcCosts = Float64Array.from(this.arcs, (arc) => edges[edgeOf(arc)].lengthKm * edges[edgeOf(arc)].costFactor);
 
     this.headings = new Float32Array(edges.length * 4);
-    edges.forEach(({ geometry }, i) => {
-      this.headings.set(this.headingInto(geometry), i * 4);
-      this.headings.set(this.headingInto(geometry.slice().reverse()), i * 4 + 2);
-    });
+    for (let i = 0; i < edges.length; i++) {
+      const { geometry } = edges[i];
+      this.writeHeadingInto(geometry, false, i * 4);
+      this.writeHeadingInto(geometry, true, i * 4 + 2);
+    }
 
     for (let n = 0; n < this.nodeCount; n++) {
       if (!usable[n]) continue;
@@ -158,10 +154,12 @@ export class RoadNetwork {
 
     const uses = new Map<number, number>();
     for (const { way } of rideable) {
-      way.nodes.forEach((id, i) => {
-        const isEnd = i === 0 || i === way.nodes.length - 1;
+      const last = way.nodes.length - 1;
+      for (let i = 0; i <= last; i++) {
+        const id = way.nodes[i];
+        const isEnd = i === 0 || i === last;
         uses.set(id, (uses.get(id) ?? 0) + (isEnd ? 2 : 1));
-      });
+      }
     }
 
     const nodes: LatLon[] = [];
@@ -220,7 +218,6 @@ export class RoadNetwork {
     return this.edges[edgeOf(arc)].costFactor;
   }
 
-  /** Whether riding `next` straight after `arc` means turning off at the junction between them. */
   isTurn(arc: Arc, next: Arc): boolean {
     // Arriving along an arc is heading opposite to the way its reverse sets out.
     const arriving = reverseOf(arc) * 2;
@@ -235,17 +232,27 @@ export class RoadNetwork {
     const py = point.lat * KM_PER_DEGREE;
     const cx = Math.floor(px / CELL_KM);
     const cy = Math.floor(py / CELL_KM);
+    const { x, y, cells } = this;
 
     let best = -1;
-    let bestKm = Infinity;
-    for (let ring = 0; ring < 400 && bestKm > (ring - 1) * CELL_KM; ring++) {
+    let bestDistSq = Infinity;
+    for (let ring = 0; ring < 400; ring++) {
+      if (ring > 0) {
+        const minRingDist = (ring - 1) * CELL_KM;
+        if (bestDistSq <= minRingDist * minRingDist) break;
+      }
       for (let dx = -ring; dx <= ring; dx++) {
         for (let dy = -ring; dy <= ring; dy++) {
           if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
-          for (const n of this.cells.get(this.cellKey(cx + dx, cy + dy)) ?? []) {
-            const km = Math.hypot(this.x[n] - px, this.y[n] - py);
-            if (km < bestKm) {
-              bestKm = km;
+          const cell = cells.get(this.cellKey(cx + dx, cy + dy));
+          if (!cell) continue;
+          for (let i = 0; i < cell.length; i++) {
+            const n = cell[i];
+            const ddx = x[n] - px;
+            const ddy = y[n] - py;
+            const distSq = ddx * ddx + ddy * ddy;
+            if (distSq < bestDistSq) {
+              bestDistSq = distSq;
               best = n;
             }
           }
@@ -256,11 +263,10 @@ export class RoadNetwork {
     return best;
   }
 
-  /** Most pleasant way between two junctions, steering away from edges marked in `usedEdges`. */
   findPath(from: number, to: number, usedEdges?: Uint8Array): Arc[] {
     const searchId = ++this.searchId;
-    const { x, y, bestCost, arrivedBy, seenIn, arcs, arcOffsets, arcHeads, arcCosts } = this;
-    const queue = new MinQueue();
+    const { x, y, bestCost, arrivedBy, seenIn, arcs, arcOffsets, arcHeads, arcCosts, headings, queue } = this;
+    queue.clear();
     const toX = x[to];
     const toY = y[to];
 
@@ -275,16 +281,28 @@ export class RoadNetwork {
       if (node === to) break;
       if (costSoFar > bestCost[node]) continue;
 
-      for (let i = arcOffsets[node]; i < arcOffsets[node + 1]; i++) {
+      const hasArriving = node !== from;
+      let arrX = 0;
+      let arrY = 0;
+      if (hasArriving) {
+        const arriving = (arrivedBy[node] ^ 1) * 2;
+        arrX = -headings[arriving];
+        arrY = -headings[arriving + 1];
+      }
+
+      const endOffset = arcOffsets[node + 1];
+      for (let i = arcOffsets[node]; i < endOffset; i++) {
+        const arc = arcs[i];
         const next = arcHeads[i];
-        const reused = usedEdges !== undefined && usedEdges[arcs[i] >> 1] === 1;
-        const turning = node !== from && this.isTurn(arrivedBy[node], arcs[i]);
+        const reused = usedEdges !== undefined && usedEdges[arc >> 1] === 1;
+        const leaving = arc * 2;
+        const turning = hasArriving && arrX * headings[leaving] + arrY * headings[leaving + 1] < STRAIGHT_ON_ALIGNMENT;
         const cost =
           costSoFar + (reused ? arcCosts[i] * REUSE_COST_FACTOR : arcCosts[i]) + (turning ? TURN_COST_KM : 0);
         if (seenIn[next] === searchId && cost >= bestCost[next]) continue;
         seenIn[next] = searchId;
         bestCost[next] = cost;
-        arrivedBy[next] = arcs[i];
+        arrivedBy[next] = arc;
         const dx = x[next] - toX;
         const dy = y[next] - toY;
         queue.push(cost + Math.sqrt(dx * dx + dy * dy) * HEURISTIC_WEIGHT, next, cost);
@@ -305,7 +323,6 @@ export class RoadNetwork {
     return this.edges.length;
   }
 
-  /** The edge's track in its drawn direction, dense enough that no terrain is skipped between points. */
   edgeTrack(edge: number): EdgeTrack {
     let track = this.tracks.get(edge);
     if (!track) {
@@ -325,13 +342,30 @@ export class RoadNetwork {
     return points;
   }
 
-  private headingInto(geometry: LatLon[]): [number, number] {
-    const [origin] = geometry;
-    const ahead = geometry.find((p) => haversineKm(origin, p) >= HEADING_SAMPLE_KM) ?? geometry[geometry.length - 1];
-    const dx = (ahead.lon - origin.lon) * this.kmPerLonDegree;
-    const dy = (ahead.lat - origin.lat) * KM_PER_DEGREE;
+  private writeHeadingInto(geometry: LatLon[], reverse: boolean, offset: number): void {
+    const last = geometry.length - 1;
+    const origin = reverse ? geometry[last] : geometry[0];
+    const sampleSq = HEADING_SAMPLE_KM * HEADING_SAMPLE_KM;
+    let dx = 0;
+    let dy = 0;
+
+    if (reverse) {
+      for (let j = last - 1; j >= 0; j--) {
+        dx = (geometry[j].lon - origin.lon) * this.kmPerLonDegree;
+        dy = (geometry[j].lat - origin.lat) * KM_PER_DEGREE;
+        if (dx * dx + dy * dy >= sampleSq) break;
+      }
+    } else {
+      for (let j = 1; j <= last; j++) {
+        dx = (geometry[j].lon - origin.lon) * this.kmPerLonDegree;
+        dy = (geometry[j].lat - origin.lat) * KM_PER_DEGREE;
+        if (dx * dx + dy * dy >= sampleSq) break;
+      }
+    }
+
     const length = Math.hypot(dx, dy) || 1;
-    return [dx / length, dy / length];
+    this.headings[offset] = dx / length;
+    this.headings[offset + 1] = dy / length;
   }
 
   private densify(geometry: LatLon[]): EdgeTrack {
@@ -356,78 +390,132 @@ export class RoadNetwork {
     return track;
   }
 
-  private cellKey(cx: number, cy: number): string {
-    return `${cx},${cy}`;
+  private cellKey(cx: number, cy: number): number {
+    return cx * CELL_KEY_STRIDE + (cy + CELL_KEY_OFFSET);
   }
 }
 
-function buildAdjacency(nodeCount: number, edges: RoadEdge[], include: (node: number) => boolean) {
-  const arcs: { tail: number; arc: Arc }[] = [];
-  edges.forEach((edge, i) => {
-    if (!include(edge.from) || !include(edge.to)) return;
-    if (edge.oneWay >= 0) arcs.push({ tail: edge.from, arc: i * 2 });
-    if (edge.oneWay <= 0) arcs.push({ tail: edge.to, arc: i * 2 + 1 });
-  });
-
+function buildAdjacency(
+  nodeCount: number,
+  edges: RoadEdge[],
+  include: (node: number) => boolean,
+  reversed = false
+) {
   const offsets = new Int32Array(nodeCount + 1);
-  for (const { tail } of arcs) offsets[tail + 1]++;
+  let arcCount = 0;
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    if (!include(edge.from) || !include(edge.to)) continue;
+    if (edge.oneWay >= 0) {
+      offsets[(reversed ? edge.to : edge.from) + 1]++;
+      arcCount++;
+    }
+    if (edge.oneWay <= 0) {
+      offsets[(reversed ? edge.from : edge.to) + 1]++;
+      arcCount++;
+    }
+  }
+
   for (let n = 0; n < nodeCount; n++) offsets[n + 1] += offsets[n];
   const next = offsets.slice();
-  const ordered = new Int32Array(arcs.length);
-  for (const { tail, arc } of arcs) ordered[next[tail]++] = arc;
+  const ordered = new Int32Array(arcCount);
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    if (!include(edge.from) || !include(edge.to)) continue;
+    if (edge.oneWay >= 0) {
+      const tail = reversed ? edge.to : edge.from;
+      ordered[next[tail]++] = reversed ? i * 2 + 1 : i * 2;
+    }
+    if (edge.oneWay <= 0) {
+      const tail = reversed ? edge.from : edge.to;
+      ordered[next[tail]++] = reversed ? i * 2 : i * 2 + 1;
+    }
+  }
   return { offsets, arcs: ordered };
 }
 
-/**
- * Marks the largest set of junctions that can all reach each other, so routing never
- * starts from an island or a one-way dead end.
- */
+// Iterative Kosaraju SCC: linear O(V + E) to find the largest mutually reachable component.
 function largestMutuallyReachable(nodeCount: number, edges: RoadEdge[]): Uint8Array {
-  const forward = buildAdjacency(nodeCount, edges, () => true);
-  const backward = buildAdjacency(
-    nodeCount,
-    edges.map((e) => ({ ...e, oneWay: -e.oneWay as RoadRules['oneWay'] })),
-    () => true
-  );
+  const usable = new Uint8Array(nodeCount);
+  if (nodeCount < 2 || edges.length === 0) return usable;
 
-  const reach = (seed: number, { offsets, arcs }: typeof forward): Uint8Array => {
-    const seen = new Uint8Array(nodeCount);
-    const stack = [seed];
-    seen[seed] = 1;
-    while (stack.length > 0) {
-      const node = stack.pop()!;
-      for (let i = offsets[node]; i < offsets[node + 1]; i++) {
-        const edge = edges[edgeOf(arcs[i])];
-        const next = arcs[i] & 1 ? edge.from : edge.to;
-        if (!seen[next]) {
-          seen[next] = 1;
-          stack.push(next);
+  const forward = buildAdjacency(nodeCount, edges, () => true, false);
+  const backward = buildAdjacency(nodeCount, edges, () => true, true);
+
+  const visited = new Uint8Array(nodeCount);
+  const order = new Int32Array(nodeCount);
+  const stackNode = new Int32Array(nodeCount);
+  const stackEdge = new Int32Array(nodeCount);
+  let orderLen = 0;
+
+  for (let start = 0; start < nodeCount; start++) {
+    if (visited[start]) continue;
+    visited[start] = 1;
+    let top = 0;
+    stackNode[0] = start;
+    stackEdge[0] = forward.offsets[start];
+    while (top >= 0) {
+      const u = stackNode[top];
+      const edgeIdx = stackEdge[top];
+      if (edgeIdx < forward.offsets[u + 1]) {
+        stackEdge[top] = edgeIdx + 1;
+        const arc = forward.arcs[edgeIdx];
+        const edge = edges[arc >> 1];
+        const v = arc & 1 ? edge.from : edge.to;
+        if (!visited[v]) {
+          visited[v] = 1;
+          top++;
+          stackNode[top] = v;
+          stackEdge[top] = forward.offsets[v];
+        }
+      } else {
+        order[orderLen++] = u;
+        top--;
+      }
+    }
+  }
+
+  const compId = new Int32Array(nodeCount).fill(-1);
+  let bestComp = -1;
+  let bestSize = 1;
+  let currentComp = 0;
+
+  for (let idx = orderLen - 1; idx >= 0; idx--) {
+    const start = order[idx];
+    if (compId[start] !== -1) continue;
+    compId[start] = currentComp;
+    let top = 0;
+    stackNode[0] = start;
+    let size = 0;
+    while (top >= 0) {
+      const u = stackNode[top--];
+      size++;
+      const end = backward.offsets[u + 1];
+      for (let i = backward.offsets[u]; i < end; i++) {
+        const arc = backward.arcs[i];
+        const edge = edges[arc >> 1];
+        const v = arc & 1 ? edge.from : edge.to;
+        if (compId[v] === -1) {
+          compId[v] = currentComp;
+          stackNode[++top] = v;
         }
       }
     }
-    return seen;
-  };
-
-  // Nearly every junction belongs to the main network, so a handful of probes finds it
-  // without searching from each of the thousands of tiny islands.
-  let best = new Uint8Array(nodeCount);
-  let bestSize = 1;
-  const stride = Math.max(1, Math.floor(nodeCount / MAX_NETWORK_PROBES));
-  for (let seed = 0; seed < nodeCount && bestSize * 2 <= nodeCount; seed += stride) {
-    if (best[seed]) continue;
-    const ahead = reach(seed, forward);
-    const behind = reach(seed, backward);
-    const component = ahead.map((reached, n) => reached & behind[n]);
-    const size = component.reduce((sum, n) => sum + n, 0);
     if (size > bestSize) {
       bestSize = size;
-      best = component;
+      bestComp = currentComp;
+    }
+    currentComp++;
+  }
+
+  if (bestComp !== -1) {
+    for (let n = 0; n < nodeCount; n++) {
+      if (compId[n] === bestComp) usable[n] = 1;
     }
   }
-  return best;
+  return usable;
 }
 
-/** Binary min-heap of nodes ordered by priority, each carrying the cost it was queued at. */
 class MinQueue {
   private readonly priorities: number[] = [];
   private readonly nodes: number[] = [];
@@ -439,6 +527,12 @@ class MinQueue {
 
   get topCost(): number {
     return this.costs[0];
+  }
+
+  clear(): void {
+    this.priorities.length = 0;
+    this.nodes.length = 0;
+    this.costs.length = 0;
   }
 
   push(priority: number, node: number, cost: number): void {

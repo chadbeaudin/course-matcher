@@ -36,4 +36,11 @@ describe('requestRoutes', () => {
     mockStream('{"type":"progress","stage":"roads"}\n');
     await expect(run()).rejects.toThrow('connection dropped');
   });
+
+  it('surfaces the server error message on non-2xx responses', async () => {
+    global.fetch = jest.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Too many requests.' }), { status: 429 })
+    );
+    await expect(run()).rejects.toThrow('Too many requests.');
+  });
 });

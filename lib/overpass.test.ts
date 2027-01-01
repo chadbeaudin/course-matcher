@@ -94,4 +94,39 @@ describe('fetchOsmWays', () => {
     });
     await expect(fetchOsmWays(BBOX)).rejects.toThrow('Road data is unavailable');
   });
+
+  it('reuses a cached superset area and coalesces concurrent identical lookups', async () => {
+    let resolveFetch!: (value: unknown) => void;
+    (global.fetch as jest.Mock).mockImplementation(
+      () => new Promise((resolve) => (resolveFetch = resolve))
+    );
+
+    const larger = { south: 39.98, west: -105.03, north: 40.03, east: -104.98 };
+    const p1 = fetchOsmWays(larger);
+    const p2 = fetchOsmWays(larger);
+    resolveFetch({ ok: true, json: async () => ({ elements: [WAY_ELEMENT] }) });
+
+    await Promise.all([p1, p2]);
+    await fetchOsmWays(BBOX);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts the in-flight Overpass fetch when the caller cancels and does not log hostnames', async () => {
+    const controller = new AbortController();
+    let passedSignal: AbortSignal | undefined;
+    (global.fetch as jest.Mock).mockImplementation((_url: string, init: RequestInit) => {
+      passedSignal = init.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        passedSignal?.addEventListener('abort', () => reject(new Error('Aborted')));
+      });
+    });
+
+    const pending = fetchOsmWays(BBOX, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBeDefined();
+    expect(passedSignal?.aborted).toBe(true);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    const logged = (console.error as jest.Mock).mock.calls.flat().join(' ');
+    expect(logged).not.toContain('overpass-api.de');
+  });
 });

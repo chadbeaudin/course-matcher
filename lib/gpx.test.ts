@@ -1,6 +1,7 @@
 import {
   parseGpx,
   buildGpxCourse,
+  computeElevationProfile,
   computeRouteStats,
   resampleProfile,
   segmentClimbs,
@@ -34,6 +35,13 @@ describe('parseGpx', () => {
   it('throws when there are no track points', () => {
     expect(() => parseGpx('<gpx></gpx>')).toThrow('No track points found in GPX file');
   });
+
+  it('rejects non-finite or out-of-range coordinates', () => {
+    const badLat = '<gpx><trk><trkseg><trkpt lat="abc" lon="-105"><ele>1500</ele></trkpt></trkseg></trk></gpx>';
+    const outOfRange = '<gpx><trk><trkseg><trkpt lat="95" lon="-105"><ele>1500</ele></trkpt></trkseg></trk></gpx>';
+    expect(() => parseGpx(badLat)).toThrow('Invalid coordinates');
+    expect(() => parseGpx(outOfRange)).toThrow('Invalid coordinates');
+  });
 });
 
 describe('computeRouteStats', () => {
@@ -66,6 +74,11 @@ describe('computeRouteStats', () => {
     expect(stats.distanceKm).toBe(0);
     expect(stats.elevationGainM).toBe(0);
     expect(stats.climbSegments).toHaveLength(0);
+  });
+
+  it('computeElevationProfile produces the same profile as computeRouteStats', () => {
+    const points = parseGpx(SAMPLE_GPX);
+    expect(computeElevationProfile(points)).toEqual(computeRouteStats(points).profile);
   });
 });
 

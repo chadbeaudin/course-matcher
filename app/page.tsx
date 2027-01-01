@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import ElevationProfileChart, { computeElevationDomainM, relativeToStart } from '@/components/ElevationProfileChart';
 import GenerateStatus from '@/components/GenerateStatus';
@@ -11,7 +11,7 @@ import { Button, ErrorMessage, SegmentedControl, ThemeToggle } from '@/component
 import { useRwgpsExport } from '@/components/useRwgpsExport';
 import { requestRoutes } from '@/lib/generateClient';
 import type { LatLon } from '@/lib/geo';
-import { buildGpxCourse, computeRouteStats } from '@/lib/gpx';
+import { buildGpxCourse, computeElevationProfile } from '@/lib/gpx';
 import type { RideType } from '@/lib/roadNetwork';
 import type { GenerateProgress, RouteCandidate } from '@/lib/routeGenerator';
 import { loadPreferences, savePreferences, saveSession, takeSession, type Race } from '@/lib/storage';
@@ -89,10 +89,18 @@ export default function Home() {
     if (rwgps.isConnecting && race && candidates) saveSession({ race, candidates, selectedIndex });
   }, [rwgps.isConnecting, race, candidates, selectedIndex]);
 
-  function handleStartChange(next: LatLon) {
-    setStart(next);
-    savePreferences({ start: next, rideType });
-  }
+  const handleStartChange = useCallback(
+    (next: LatLon) => {
+      setStart(next);
+      savePreferences({ start: next, rideType });
+    },
+    [rideType]
+  );
+
+  const handleMapStartChange = useCallback(
+    (lat: number, lon: number) => handleStartChange({ lat, lon }),
+    [handleStartChange]
+  );
 
   function handleRideTypeChange(next: RideType) {
     setRideType(next);
@@ -159,7 +167,7 @@ export default function Home() {
   const routeProfiles = useMemo(
     () =>
       (candidates ?? []).map(({ points, matchedRange }) =>
-        relativeToStart(computeRouteStats(points.slice(matchedRange.start, matchedRange.end)).profile)
+        relativeToStart(computeElevationProfile(points.slice(matchedRange.start, matchedRange.end)))
       ),
     [candidates]
   );
@@ -228,6 +236,7 @@ export default function Home() {
                     <input
                       type="number"
                       min="0"
+                      max={unitSystem === 'imperial' ? '30' : '50'}
                       step="0.5"
                       value={approachInput}
                       onChange={(e) => setApproachInput(e.target.value)}
@@ -282,7 +291,7 @@ export default function Home() {
             center={start ? [start.lat, start.lon] : DEFAULT_MAP_CENTER}
             zoom={start ? START_ZOOM : DEFAULT_ZOOM}
             markerPosition={start ? [start.lat, start.lon] : null}
-            onStartChange={candidates || progress ? undefined : (lat, lon) => handleStartChange({ lat, lon })}
+            onStartChange={candidates || progress ? undefined : handleMapStartChange}
             routeOptions={routeOptions}
             highlightedRouteId={selectedIndex}
             onRouteOptionClick={setSelectedIndex}
