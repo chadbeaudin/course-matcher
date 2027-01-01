@@ -47,11 +47,8 @@ export function SegmentedControl<T extends string>({
   );
 }
 
-export function formatAppVersion(version?: string, commit?: string): string {
-  const parts: string[] = [];
-  if (version) parts.push(`v${version}`);
-  if (commit) parts.push(commit.slice(0, 7));
-  return parts.join(' · ');
+export function formatAppVersion(version?: string): string {
+  return version ? `v${version}` : '';
 }
 
 export function ErrorMessage({ children }: { children: React.ReactNode }) {
