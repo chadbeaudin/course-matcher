@@ -73,6 +73,9 @@ export default function ElevationProfileChart({
     [profile, targetProfile, unitSystem]
   );
 
+  const [minM, maxM] = elevationDomainM ?? computeElevationDomainM([profile]);
+  const elevationTicks = roundTicks(toDisplayElevation(minM), toDisplayElevation(maxM), 4);
+
   const highlight = useMemo(() => {
     if (!highlightPoint || data.length === 0) return null;
     const cosLat = Math.cos((highlightPoint.lat * Math.PI) / 180);
@@ -91,7 +94,7 @@ export default function ElevationProfileChart({
   }, [data, highlightPoint]);
 
   return (
-    <ResponsiveContainer width="100%" height={240}>
+    <ResponsiveContainer width="100%" height="100%">
       <AreaChart
         data={data}
         margin={{ top: 8, right: 16, left: 8, bottom: 8 }}
@@ -107,7 +110,10 @@ export default function ElevationProfileChart({
       >
         <XAxis
           dataKey="distance"
-          tickFormatter={(v) => `${v} ${distUnit}`}
+          type="number"
+          domain={[0, 'dataMax']}
+          ticks={roundTicks(0, data.at(-1)?.distance ?? 0, 8).filter((t) => t <= (data.at(-1)?.distance ?? 0))}
+          tickFormatter={(v) => `${Math.round(v * 10) / 10} ${distUnit}`}
           minTickGap={40}
           tick={{ fill: tickColor }}
         />
@@ -115,11 +121,8 @@ export default function ElevationProfileChart({
           tickFormatter={(v) => `${v} ${eleUnit}`}
           width={72}
           tick={{ fill: tickColor }}
-          domain={
-            elevationDomainM
-              ? [Math.round(toDisplayElevation(elevationDomainM[0])), Math.round(toDisplayElevation(elevationDomainM[1]))]
-              : ['auto', 'auto']
-          }
+          ticks={elevationTicks}
+          domain={[elevationTicks[0], elevationTicks[elevationTicks.length - 1]]}
         />
         <Tooltip
           formatter={(value, name) => [`${value} ${eleUnit}`, name]}
@@ -134,9 +137,11 @@ export default function ElevationProfileChart({
         <Area
           type="monotone"
           dataKey="elevation"
-          name="This route"
+          name={targetProfile ? 'This route' : 'Race'}
           stroke="#2563eb"
+          strokeWidth={2}
           fill="none"
+          isAnimationActive={false}
           connectNulls
         />
         {targetProfile && (
@@ -148,6 +153,7 @@ export default function ElevationProfileChart({
             strokeWidth={2}
             strokeDasharray="5 4"
             dot={false}
+            isAnimationActive={false}
             connectNulls
           />
         )}
@@ -164,6 +170,23 @@ export default function ElevationProfileChart({
       </AreaChart>
     </ResponsiveContainer>
   );
+}
+
+/** Evenly spaced round numbers covering min to max, in roughly `count` steps. */
+export function roundTicks(min: number, max: number, count: number): number[] {
+  const roughStep = (max - min) / count;
+  if (roughStep <= 0) return [min];
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const step = [1, 2, 5, 10].map((m) => m * magnitude).find((s) => s >= roughStep)!;
+  const first = Math.floor(min / step);
+  const last = Math.ceil(max / step);
+  return Array.from({ length: last - first + 1 }, (_, i) => Number(((first + i) * step).toFixed(6)));
+}
+
+/** Shifts a profile to start at zero, so rides at different altitudes can be compared by shape. */
+export function relativeToStart(profile: ProfilePoint[]): ProfilePoint[] {
+  const startM = profile[0]?.elevationM ?? 0;
+  return profile.map((p) => ({ ...p, elevationM: p.elevationM - startM }));
 }
 
 /**
@@ -197,7 +220,7 @@ export function buildChartData(
   const targetMaxDistanceKm = targetProfile.at(-1)?.distanceKm ?? 0;
   const routeMaxDistanceKm = profile.at(-1)?.distanceKm ?? 0;
   const maxDistanceKm = Math.max(routeMaxDistanceKm, targetMaxDistanceKm);
-  const binCount = 60;
+  const binCount = 250;
   // Bin spacing is fixed to the target's own distance so its resampled shape stays
   // identical across renders, regardless of which candidate route (with a different
   // total distance) is currently displayed alongside it.

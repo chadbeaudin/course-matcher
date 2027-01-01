@@ -1,4 +1,4 @@
-import { buildChartData, computeElevationDomainM } from './ElevationProfileChart';
+import { buildChartData, computeElevationDomainM, relativeToStart, roundTicks } from './ElevationProfileChart';
 import type { ProfilePoint } from '@/lib/gpx';
 
 function makeProfile(distances: number[], elevationFn: (km: number) => number): ProfilePoint[] {
@@ -75,5 +75,18 @@ describe('computeElevationDomainM', () => {
 
     expect(domainWithB[0]).toBeLessThanOrEqual(domainWithA[0]);
     expect(domainWithB[1]).toBeGreaterThanOrEqual(domainWithA[1]);
+  });
+});
+
+describe('relativeToStart', () => {
+  it('shifts a profile to begin at zero without changing its shape', () => {
+    const profile = makeProfile([0, 1, 2], (km) => 1600 + km * 50);
+    expect(relativeToStart(profile).map((p) => p.elevationM)).toEqual([0, 50, 100]);
+  });
+});
+
+describe('roundTicks', () => {
+  it('covers the range in even round steps', () => {
+    expect(roundTicks(-46, 914, 4)).toEqual([-500, 0, 500, 1000]);
   });
 });

@@ -22,91 +22,65 @@ interface LatLon {
 interface RouteOption {
   id: number;
   points: [number, number][];
+  /** Index range of the matched course; anything outside it is the ride out and back. */
+  matchedRange: { start: number; end: number };
 }
 
 interface MapProps {
   center: [number, number];
-  zoom?: number;
-  markerPosition?: [number, number] | null;
-  onMapClick?: (lat: number, lon: number) => void;
-  route?: [number, number][];
-  className?: string;
+  zoom: number;
+  markerPosition: [number, number] | null;
+  /** When given, clicking the map or dragging the marker moves the start point. */
+  onStartChange?: (lat: number, lon: number) => void;
   /** A point (e.g. from hovering an elevation chart) to highlight on the map. */
-  hoveredPoint?: LatLon | null;
-  /** Called with the nearest point on `route` as the mouse moves over it, or null when it leaves. */
-  onRouteHover?: (point: LatLon | null) => void;
-  /** Multiple candidate routes to render at once, e.g. on a route-selection screen. */
-  routeOptions?: RouteOption[];
-  /** id of the route drawn in the highlight color (defaults to the recommended one). */
-  recommendedRouteId?: number;
-  /** id of the route currently hovered/highlighted, overriding the recommended color. */
-  highlightedRouteId?: number | null;
-  /** Called with a route's id when the mouse enters/leaves it, or null on leave. */
-  onRouteOptionHover?: (id: number | null) => void;
-  /** Called with a route's id when it's clicked. */
-  onRouteOptionClick?: (id: number) => void;
+  hoveredPoint: LatLon | null;
+  /** Called with the nearest point on the highlighted route as the mouse moves over it, or null when it leaves. */
+  onRouteHover: (point: LatLon | null) => void;
+  routeOptions: RouteOption[];
+  highlightedRouteId: number;
+  onRouteOptionClick: (id: number) => void;
 }
 
-function ClickHandler({ onMapClick }: { onMapClick?: (lat: number, lon: number) => void }) {
+function ClickHandler({ onStartChange }: { onStartChange: (lat: number, lon: number) => void }) {
   useMapEvents({
     click(e) {
-      onMapClick?.(e.latlng.lat, e.latlng.lng);
+      onStartChange(e.latlng.lat, e.latlng.lng);
     },
   });
   return null;
 }
 
-function InvalidateSizeOnMount() {
+/** Leaflet only measures its container once, so tell it whenever the layout around it changes. */
+function FollowContainerSize() {
   const map = useMap();
   useEffect(() => {
-    // Leaflet measures its container synchronously on init, which can run before a
-    // flex/dynamic layout has settled into its final size.
-    const id = requestAnimationFrame(() => map.invalidateSize());
-    return () => cancelAnimationFrame(id);
+    const observer = new ResizeObserver(() => map.invalidateSize());
+    observer.observe(map.getContainer());
+    return () => observer.disconnect();
   }, [map]);
   return null;
 }
 
-function RecenterOnChange({ center }: { center: [number, number] }) {
+function RecenterOnChange({ center, zoom }: { center: [number, number]; zoom: number }) {
   const map = useMap();
   const [lat, lon] = center;
   useEffect(() => {
-    map.setView([lat, lon]);
-    // Only re-center when the coordinates actually change, not on every
-    // parent re-render (`center` is a new array literal each time).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lat, lon, map]);
+    // Leave the view alone when the new start is already on screen, e.g. after a map click.
+    if (map.getZoom() >= zoom && map.getBounds().contains([lat, lon])) return;
+    map.setView([lat, lon], Math.max(zoom, map.getZoom()));
+  }, [lat, lon, zoom, map]);
   return null;
 }
 
-/**
- * Zooms/pans the map once so the full extent of the given route(s) is visible,
- * rather than leaving it centered at the default zoom around the start point.
- */
-function FitRouteBounds({
-  route,
-  routeOptions,
-}: {
-  route?: [number, number][];
-  routeOptions?: RouteOption[];
-}) {
+/** Brings every route into view whenever a new set of routes arrives. */
+function FitRouteBounds({ routeOptions }: { routeOptions: RouteOption[] }) {
   const map = useMap();
-  const firedRef = useRef(false);
-
   useEffect(() => {
-    if (firedRef.current) return;
-    const allPoints: [number, number][] = [...(route ?? [])];
-    routeOptions?.forEach((option) => allPoints.push(...option.points));
+    const allPoints = routeOptions.flatMap((option) => option.points);
     if (allPoints.length < 2) return;
-
-    firedRef.current = true;
-    // The container's real size (e.g. from a flex layout) can settle after Leaflet's
-    // initial measurement, leaving its cached size stale — invalidate it first so
-    // fitBounds (and the SVG renderer's clip bounds) use the actual visible area.
     map.invalidateSize();
     map.fitBounds(L.latLngBounds(allPoints), { padding: [32, 32] });
-  }, [map, route, routeOptions]);
-
+  }, [map, routeOptions]);
   return null;
 }
 
@@ -200,83 +174,75 @@ function RouteHoverTracker({
 
 export default function Map({
   center,
-  zoom = 14,
+  zoom,
   markerPosition,
-  onMapClick,
-  route,
-  className,
+  onStartChange,
   hoveredPoint,
   onRouteHover,
   routeOptions,
-  recommendedRouteId,
   highlightedRouteId,
-  onRouteOptionHover,
   onRouteOptionClick,
 }: MapProps) {
+  const highlighted = routeOptions.find((option) => option.id === highlightedRouteId);
+  const others = routeOptions.filter((option) => option !== highlighted);
+
   return (
-    <MapContainer
-      center={center}
-      zoom={zoom}
-      zoomSnap={1}
-      className={className ?? 'h-full w-full'}
-    >
+    <MapContainer center={center} zoom={zoom} className="h-full w-full">
       <TileLayer
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      <InvalidateSizeOnMount />
-      <RecenterOnChange center={center} />
-      <FitRouteBounds route={route} routeOptions={routeOptions} />
-      <ClickHandler onMapClick={onMapClick} />
-      {markerPosition && <Marker position={markerPosition} />}
-      {route && route.length > 1 && (
-        <Polyline positions={route} pathOptions={{ color: '#2563eb', weight: 5, opacity: 0.85 }} />
+      <FollowContainerSize />
+      <RecenterOnChange center={center} zoom={zoom} />
+      <FitRouteBounds routeOptions={routeOptions} />
+      {onStartChange && <ClickHandler onStartChange={onStartChange} />}
+      {markerPosition && (
+        <Marker
+          key={onStartChange ? 'draggable' : 'fixed'}
+          position={markerPosition}
+          draggable={!!onStartChange}
+          eventHandlers={{
+            dragend(e) {
+              const { lat, lng } = (e.target as L.Marker).getLatLng();
+              onStartChange?.(lat, lng);
+            },
+          }}
+        />
       )}
-      {route && route.length > 1 && onRouteHover && (
-        <RouteHoverTracker route={route} onRouteHover={onRouteHover} />
-      )}
-      {[...(routeOptions ?? [])]
-        .sort((a, b) => {
-          const aHighlighted =
-            (highlightedRouteId != null ? a.id === highlightedRouteId : a.id === recommendedRouteId) ? 1 : 0;
-          const bHighlighted =
-            (highlightedRouteId != null ? b.id === highlightedRouteId : b.id === recommendedRouteId) ? 1 : 0;
-          return aHighlighted - bHighlighted;
-        })
-        .map((option) => {
-        const isHighlighted =
-          highlightedRouteId != null
-            ? option.id === highlightedRouteId
-            : option.id === recommendedRouteId;
-        const eventHandlers =
-          onRouteOptionHover || onRouteOptionClick
-            ? {
-                mouseover: () => onRouteOptionHover?.(option.id),
-                mouseout: () => onRouteOptionHover?.(null),
-                click: () => onRouteOptionClick?.(option.id),
-              }
-            : undefined;
-        return (
-          <Fragment key={option.id}>
-            {/* Wide, invisible line so hovering/clicking near a thin route doesn't require pixel-precision. */}
-            <Polyline
-              positions={option.points}
-              pathOptions={{ opacity: 0, weight: 20 }}
-              eventHandlers={eventHandlers}
-            />
-            <Polyline
-              positions={option.points}
-              pathOptions={{
-                color: isHighlighted ? '#2563eb' : '#c026d3',
-                weight: isHighlighted ? 5 : 4,
-                opacity: isHighlighted ? 0.9 : 0.85,
-              }}
-              interactive={false}
-            />
-          </Fragment>
-        );
-      })}
+      {others.map((option) => (
+        <Fragment key={option.id}>
+          {/* Wide, invisible line so clicking near a thin route doesn't require pixel-precision. */}
+          <Polyline
+            positions={option.points}
+            pathOptions={{ opacity: 0, weight: 20 }}
+            eventHandlers={{ click: () => onRouteOptionClick(option.id) }}
+          />
+          <Polyline
+            positions={option.points}
+            pathOptions={{ color: '#c026d3', weight: 3, opacity: 0.55 }}
+            interactive={false}
+          />
+        </Fragment>
+      ))}
+      {highlighted && <HighlightedRoute key={`highlighted-${highlighted.id}`} route={highlighted} />}
+      {highlighted && <RouteHoverTracker route={highlighted.points} onRouteHover={onRouteHover} />}
       <HoverMarker point={hoveredPoint} />
     </MapContainer>
+  );
+}
+
+function HighlightedRoute({ route }: { route: RouteOption }) {
+  const { points, matchedRange } = route;
+  const approach = { color: '#2563eb', weight: 4, opacity: 0.8, dashArray: '2 8' };
+  return (
+    <>
+      <Polyline positions={points.slice(0, matchedRange.start + 1)} pathOptions={approach} interactive={false} />
+      <Polyline positions={points.slice(matchedRange.end - 1)} pathOptions={approach} interactive={false} />
+      <Polyline
+        positions={points.slice(matchedRange.start, matchedRange.end)}
+        pathOptions={{ color: '#2563eb', weight: 5, opacity: 0.9 }}
+        interactive={false}
+      />
+    </>
   );
 }

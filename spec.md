@@ -47,8 +47,8 @@ This is the hard technical part — not just filtering existing routes, but gene
 **Approach**: reuse the routing infrastructure already built for [StreetSweep](../StreetSweep) rather than a hosted routing API.
 
 - **Road/trail network**: public Overpass API (`overpass-api.de`) for OSM data, via an in-memory tile-snapped cache in `lib/overpass.ts`. The original plan was to reuse StreetSweep's self-hosted instance (`overpass.bigtimber.cloud`, on the user's unRAID box) — switched to the public instance while that box is re-indexing OSM data for North America. `OVERPASS_URL` is a plain env var, so swapping back once the self-hosted instance is ready is a one-line change (both locally and in Vercel's project settings).
-- **Graph & pathfinding**: build an `ngraph.graph` from the Overpass data and use `ngraph.path` (A*) for point-to-point routing, following the pattern in `StreetSweep/lib/graph.ts` (`StreetGraph`). course-matcher's need is simpler than StreetSweep's Chinese Postman solver — just shortest/candidate paths between generated waypoints, not full street coverage.
-- **Elevation**: reuse the multi-provider fallback from `StreetSweep/lib/elevation.ts` — Open Topo Data (primary) → Open-Meteo (batched fallback).
+- **Graph & pathfinding**: `lib/roadNetwork.ts` builds a compact junction graph from the Overpass data and routes with A*, weighting roads by ride type and penalizing turns and already-ridden roads.
+- **Elevation**: AWS Terrain Tiles (`lib/terrain.ts`), ~30 m resolution with no rate limit. Replaced Open Topo Data / Open-Meteo, whose limits forced sparse sampling, and the self-hosted 90 m dataset, which has gaps along whole-degree latitudes.
 - **Cache/persistence**: StreetSweep runs its own Postgres on the same unRAID box (`192.168.1.138:5435`, not Neon) for the `osm_cache` table. course-matcher can reuse this instance — either sharing the `osm_cache` table directly (same Overpass source data, avoids duplicate tile fetches) or a separate schema/database on the same server. Decide during implementation.
 
 **Generation loop**:
@@ -56,13 +56,11 @@ This is the hard technical part — not just filtering existing routes, but gene
 2. Route between waypoints via the local road graph (A*) to get an actual rideable/runnable path.
 3. Compute real distance + elevation gain from the routed path.
 4. Score each candidate against the race's distance, elevation gain, and profile-shape signature.
-5. Iterate (adjust waypoint radius/bearing) to converge toward better-scoring candidates — a constrained search problem, not a closed-form calculation. Start with simple randomized search; consider simulated annealing if quality isn't good enough.
+5. Iterate (adjust waypoint radius/bearing) to converge toward better-scoring candidates — a constrained search problem, not a closed-form calculation. Implemented as simulated annealing over the waypoints.
 6. Return the top N distinct candidates.
 
 **Open technical questions to resolve during implementation:**
 - Share Postgres `osm_cache` table with StreetSweep, or separate schema on the same unRAID Postgres instance?
-- Search strategy specifics (randomized search vs. simulated annealing vs. genetic algorithm) — start simple, iterate.
-- Surface/trail tagging: how to filter Overpass way data by road/gravel/trail from OSM tags for the user-selectable surface preference.
 
 ## RWGPS integration
 

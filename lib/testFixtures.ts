@@ -29,8 +29,8 @@ export const SAMPLE_GPX = `<?xml version="1.0" encoding="UTF-8"?>
 </gpx>`;
 
 // An NxN grid of intersections connected by N horizontal + N vertical ways, node ids
-// row-major from the SW corner. Default spacing (~111m) matches GRID_WAYS below.
-export function makeGridWays(size = 3, spacingDeg = 0.001): OSMWay[] {
+// row-major from the SW corner.
+export function makeGridWays(size: number, spacingDeg: number): OSMWay[] {
   const coord = (row: number, col: number) => ({
     lat: 40.0 + row * spacingDeg,
     lon: -105.0 + col * spacingDeg,
@@ -40,18 +40,17 @@ export function makeGridWays(size = 3, spacingDeg = 0.001): OSMWay[] {
 
   const rows = indices.map((row) => ({
     id: 100 + row,
+    tags: { highway: 'unclassified' },
     nodes: indices.map((col) => nodeId(row, col)),
     geometry: indices.map((col) => coord(row, col)),
   }));
 
   const cols = indices.map((col) => ({
     id: 200 + col,
+    tags: { highway: 'unclassified' },
     nodes: indices.map((row) => nodeId(row, col)),
     geometry: indices.map((row) => coord(row, col)),
   }));
 
   return [...rows, ...cols];
 }
-
-// 3x3 grid of intersections (~111m spacing, node ids 1-9 row-major from the SW corner).
-export const GRID_WAYS: OSMWay[] = makeGridWays();

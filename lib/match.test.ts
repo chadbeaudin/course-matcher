@@ -1,0 +1,53 @@
+import { compareRides, scoreMatch, signatureOfProfile } from './match';
+
+/** A 40 km ride sampled every 50 m. */
+function ride(elevation: (km: number) => number, distanceKm = 40) {
+  const count = Math.round(distanceKm / 0.05);
+  return signatureOfProfile(
+    Array.from({ length: count + 1 }, (_, i) => {
+      const km = (i / count) * distanceKm;
+      return { distanceKm: km, elevationM: elevation(km) };
+    })
+  );
+}
+
+const rolling = (km: number) => 100 * Math.sin((km / 40) * 2 * Math.PI * 4);
+
+describe('compareRides', () => {
+  it('scores a ride against itself as a perfect match', () => {
+    const race = ride(rolling);
+    expect(scoreMatch(compareRides(race, race))).toEqual({
+      overall: 100, distance: 100, climbing: 100, steepness: 100, shape: 100,
+    });
+  });
+
+  it('ignores the altitude the ride happens at', () => {
+    expect(scoreMatch(compareRides(ride(rolling), ride((km) => 1600 + rolling(km)))).overall).toBe(100);
+  });
+
+  it('marks a shorter route as negative distance error', () => {
+    expect(compareRides(ride(rolling), ride(rolling, 30)).distance).toBeCloseTo(-0.25, 5);
+  });
+
+  it('only marks down hill placement when the same hills come in a different order', () => {
+    const errors = compareRides(ride(rolling), ride((km) => -rolling(km)));
+    expect(errors.climbing).toBeCloseTo(0, 1);
+    expect(errors.steepness).toBeLessThan(0.05);
+    expect(errors.shape).toBe(1);
+  });
+
+  it('notices when equal gain comes from steeper, shorter climbs', () => {
+    const steep = ride((km) => (km % 10 < 1 ? 200 * (km % 10) : km % 10 < 2 ? 200 * (2 - (km % 10)) : 0));
+    const errors = compareRides(ride(rolling), steep);
+    expect(errors.climbing).toBeLessThan(0.1);
+    expect(errors.steepness).toBeGreaterThan(0.4);
+  });
+
+  it('compares a point-to-point race by its hills, not its net descent', () => {
+    expect(compareRides(ride((km) => rolling(km) - km * 10), ride(rolling)).shape).toBeLessThan(0.05);
+  });
+
+  it('stays finite for a completely flat race', () => {
+    expect(scoreMatch(compareRides(ride(() => 0), ride(() => 0))).overall).toBe(100);
+  });
+});
