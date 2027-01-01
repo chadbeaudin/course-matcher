@@ -208,7 +208,8 @@ export default function Home() {
           ) : (
             <>
               <p className="text-sm text-gray-600 dark:text-gray-400">
-                Train for a race without traveling to it. Get a loop from your door with the same distance and climbing.
+                Upload a race course, pick any starting point, and get a route there with similar distance and climbing.
+                Train for your race near home, on a trip, or wherever you ride.
               </p>
               <Step title="Your race">
                 <RacePicker race={race} unitSystem={unitSystem} onChange={setRace} />

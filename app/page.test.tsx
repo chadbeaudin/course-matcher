@@ -51,6 +51,11 @@ describe('planning a ride', () => {
     Object.defineProperty(navigator, 'language', { value: 'de-DE', configurable: true });
   });
 
+  it('explains that a ride can start anywhere', () => {
+    render(<Home />);
+    expect(screen.getByText(/pick any starting point/)).toBeInTheDocument();
+  });
+
   it('says what is still needed before routes can be found', async () => {
     render(<Home />);
     const find = screen.getByRole('button', { name: 'Find matching routes' });
