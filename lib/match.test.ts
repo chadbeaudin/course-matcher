@@ -12,11 +12,7 @@ function ride(elevation: (km: number) => number, distanceKm = 40) {
 }
 
 const rolling = (km: number) => 100 * Math.sin((km / 40) * 2 * Math.PI * 4);
-const singleClimbAt = (startKm: number) => (km: number) => {
-  if (km < startKm || km > startKm + 6) return 0;
-  const x = km - startKm;
-  return x <= 3 ? x * 100 : (6 - x) * 100;
-};
+const arch = (km: number) => 400 * Math.sin((km / 40) * Math.PI);
 
 describe('compareRides', () => {
   it('scores a ride against itself as a perfect match', () => {
@@ -34,25 +30,25 @@ describe('compareRides', () => {
     expect(compareRides(ride(rolling), ride(rolling, 30)).distance).toBeCloseTo(-0.25, 5);
   });
 
-  it('only marks down hill placement when the same hills come in a different part of the ride', () => {
-    const early = ride(singleClimbAt(2));
-    const late = ride(singleClimbAt(32));
-    const errors = compareRides(early, late);
-    expect(errors.climbing).toBeCloseTo(0, 1);
-    expect(errors.steepness).toBeLessThan(0.05);
-    expect(scoreMatch(errors).shape).toBe(0);
+  it('scores an inverted profile as 0% hill placement while keeping an uncapped gradient', () => {
+    const peak = ride(arch);
+    const valley = ride((km) => -arch(km));
+    const flat = ride(() => 0);
+
+    const inverted = compareRides(peak, valley);
+    const uncorrelated = compareRides(peak, flat);
+    expect(scoreMatch(inverted).shape).toBe(0);
+    expect(inverted.shape).toBeCloseTo(2, 2);
+    expect(uncorrelated.shape).toBe(1);
+    expect(inverted.shape).toBeGreaterThan(uncorrelated.shape);
   });
 
-  it('gives partial placement credit and a smooth gradient as climbs move closer', () => {
-    const race = ride(singleClimbAt(4));
-    const shiftedSlightly = compareRides(race, ride(singleClimbAt(8)));
-    const shiftedMid = compareRides(race, ride(singleClimbAt(20)));
-    const shiftedFar = compareRides(race, ride(singleClimbAt(32)));
-
-    expect(scoreMatch(shiftedSlightly).shape).toBeGreaterThan(60);
-    expect(scoreMatch(shiftedSlightly).shape).toBeLessThan(95);
-    expect(shiftedSlightly.shape).toBeLessThan(shiftedMid.shape);
-    expect(shiftedMid.shape).toBeLessThan(shiftedFar.shape);
+  it('scores partial profile matches proportionally instead of pegging at 0%', () => {
+    const race = ride((km) => Math.sin((km / 40) * 2 * Math.PI) * 200);
+    // Shifted by 1/6 of a cycle: correlation cos(60 deg) = 0.5 -> 50% placement.
+    const shifted = ride((km) => Math.sin(((km / 40) + 1 / 6) * 2 * Math.PI) * 200);
+    const errors = compareRides(race, shifted);
+    expect(scoreMatch(errors).shape).toBeCloseTo(50, -1);
   });
 
   it('notices when equal gain comes from steeper, shorter climbs', () => {
