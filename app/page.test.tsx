@@ -5,6 +5,7 @@ jest.mock('next/dynamic', () => () => function MapStub({ onStartChange }: { onSt
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import Home from './page';
+import { formatAppVersion } from '@/components/controls';
 import { requestRoutes } from '@/lib/generateClient';
 import { parseGpx } from '@/lib/gpx';
 import type { RouteCandidate } from '@/lib/routeGenerator';
@@ -211,6 +212,26 @@ describe('planning a ride', () => {
     fireEvent.click(screen.getByRole('button', { name: /switch to dark theme/i }));
     expect(document.documentElement).toHaveClass('dark');
     expect(localStorage.getItem('course-matcher:theme')).toBe('dark');
+  });
+
+  it('displays the app version and commit in the header', () => {
+    expect(formatAppVersion('0.1.0', '330b9b9abcdef')).toBe('v0.1.0 · 330b9b9');
+    expect(formatAppVersion('0.1.0', '')).toBe('v0.1.0');
+    expect(formatAppVersion('', '')).toBe('');
+
+    const origVersion = process.env.NEXT_PUBLIC_APP_VERSION;
+    const origCommit = process.env.NEXT_PUBLIC_APP_COMMIT;
+    process.env.NEXT_PUBLIC_APP_VERSION = '0.1.0';
+    process.env.NEXT_PUBLIC_APP_COMMIT = '330b9b9';
+    try {
+      render(<Home />);
+      expect(screen.getByLabelText('App version')).toHaveTextContent('v0.1.0 · 330b9b9');
+    } finally {
+      if (origVersion === undefined) delete process.env.NEXT_PUBLIC_APP_VERSION;
+      else process.env.NEXT_PUBLIC_APP_VERSION = origVersion;
+      if (origCommit === undefined) delete process.env.NEXT_PUBLIC_APP_COMMIT;
+      else process.env.NEXT_PUBLIC_APP_COMMIT = origCommit;
+    }
   });
 
   it('rejects oversized GPX files and survives corrupt saved preferences', async () => {

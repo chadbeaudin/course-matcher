@@ -7,7 +7,7 @@ import GenerateStatus from '@/components/GenerateStatus';
 import RacePicker from '@/components/RacePicker';
 import RouteResults from '@/components/RouteResults';
 import StartPicker from '@/components/StartPicker';
-import { Button, ErrorMessage, SegmentedControl, ThemeToggle } from '@/components/controls';
+import { Button, ErrorMessage, formatAppVersion, SegmentedControl, ThemeToggle } from '@/components/controls';
 import { useRwgpsExport } from '@/components/useRwgpsExport';
 import { requestRoutes } from '@/lib/generateClient';
 import type { LatLon } from '@/lib/geo';
@@ -180,11 +180,20 @@ export default function Home() {
 
   const missing = !race ? 'Add your race to get started.' : !start ? 'Choose where you want to start.' : null;
 
+  const appVersion = formatAppVersion(process.env.NEXT_PUBLIC_APP_VERSION, process.env.NEXT_PUBLIC_APP_COMMIT);
+
   return (
     <div className="flex min-h-screen flex-col md:h-screen md:flex-row">
       <aside className="order-2 flex flex-col border-gray-200 md:order-1 md:w-96 md:shrink-0 md:border-r dark:border-gray-800">
         <header className="flex items-center justify-between gap-2 border-b border-gray-200 px-4 py-3 dark:border-gray-800">
-          <h1 className="text-base font-semibold">course-matcher</h1>
+          <div className="flex items-baseline gap-2">
+            <h1 className="text-base font-semibold">course-matcher</h1>
+            {appVersion && (
+              <span aria-label="App version" className="text-xs tabular-nums text-gray-500 dark:text-gray-400">
+                {appVersion}
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-2">
             <SegmentedControl
               label="Units"
