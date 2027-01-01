@@ -38,6 +38,12 @@ const DEFAULT_MAP_CENTER: [number, number] = [39.7392, -104.9903];
 const DEFAULT_ZOOM = 9;
 const START_ZOOM = 13;
 
+const ROAD_OPTIONS: { value: RideType; label: string; description: string }[] = [
+  { value: 'road', label: 'Mostly paved', description: 'Stays on pavement wherever it can.' },
+  { value: 'mixed', label: 'Any mix', description: 'Uses paved and gravel roads equally.' },
+  { value: 'gravel', label: 'Mostly gravel', description: 'Seeks out gravel, using pavement to connect it.' },
+];
+
 export default function Home() {
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('metric');
   const [theme, setTheme] = useState<Theme>('light');
@@ -213,13 +219,13 @@ export default function Home() {
               <Step title="Roads">
                 <SegmentedControl
                   label="Road type"
-                  options={[
-                    { value: 'road', label: 'Paved' },
-                    { value: 'gravel', label: 'Gravel' },
-                  ]}
+                  options={ROAD_OPTIONS}
                   value={rideType}
                   onChange={handleRideTypeChange}
                 />
+                <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
+                  {ROAD_OPTIONS.find((option) => option.value === rideType)?.description}
+                </p>
                 <label className="mt-3 flex items-center justify-between gap-3 text-sm">
                   <span>
                     Warm-up distance

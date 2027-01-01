@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateCandidateRoutes, type RouteCandidate } from '@/lib/routeGenerator';
+import { isRideType } from '@/lib/roadNetwork';
 import type { GenerateEvent, GenerateRequest } from '@/lib/generateClient';
 
 const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -19,7 +20,7 @@ function isValidBody(body: unknown): body is GenerateRequest {
   return (
     isNumber(b.startLat) &&
     isNumber(b.startLon) &&
-    (b.rideType === 'road' || b.rideType === 'gravel') &&
+    isRideType(b.rideType) &&
     isNumber(b.approachDistanceKm) &&
     b.approachDistanceKm >= 0 &&
     isNumber(b.seed) &&
