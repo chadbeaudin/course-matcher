@@ -31,6 +31,8 @@ export default function RwgpsConnectDialog({ isOpen, onClose }: { isOpen: boolea
           <button
             type="button"
             onClick={() => {
+              // OAuth API route returns a 307 redirect to RideWithGPS, not a Next.js page.
+              // eslint-disable-next-line @next/next/no-location-assign-relative-destination
               window.location.href = '/api/rwgps/auth';
             }}
             className="rounded-md bg-gray-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-gray-800 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white"

@@ -67,6 +67,8 @@ export default function Home() {
   const rwgps = useRwgpsExport({ points: selected?.points ?? null, defaultName: race ? `${race.name} match` : '' });
 
   useEffect(() => {
+    // Hydrate browser-only preferences and one-time session after SSR so server and initial client HTML match.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setUnitSystem(loadStoredUnitSystem() ?? detectDefaultUnitSystem());
     setTheme(loadStoredTheme() ?? detectDefaultTheme());
 

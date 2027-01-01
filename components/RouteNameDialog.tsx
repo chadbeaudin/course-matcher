@@ -1,26 +1,17 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
-export default function RouteNameDialog({
-  isOpen,
+function RouteNameDialogBody({
   initialName,
   onClose,
   onConfirm,
 }: {
-  isOpen: boolean;
   initialName: string;
   onClose: () => void;
   onConfirm: (name: string) => void;
 }) {
   const [name, setName] = useState(initialName);
-
-  useEffect(() => {
-    if (isOpen) setName(initialName);
-  }, [isOpen, initialName]);
-
-  if (!isOpen) return null;
-
   const canConfirm = name.trim().length > 0;
 
   return (
@@ -63,4 +54,19 @@ export default function RouteNameDialog({
       </div>
     </div>
   );
+}
+
+export default function RouteNameDialog({
+  isOpen,
+  initialName,
+  onClose,
+  onConfirm,
+}: {
+  isOpen: boolean;
+  initialName: string;
+  onClose: () => void;
+  onConfirm: (name: string) => void;
+}) {
+  if (!isOpen) return null;
+  return <RouteNameDialogBody key={initialName} initialName={initialName} onClose={onClose} onConfirm={onConfirm} />;
 }

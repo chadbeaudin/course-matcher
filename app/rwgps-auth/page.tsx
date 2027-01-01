@@ -9,25 +9,17 @@ function RwgpsAuthCallback() {
   const stateParam = searchParams.get('state');
   const error = searchParams.get('error');
   const router = useRouter();
-  const [status, setStatus] = useState('Connecting to RideWithGPS…');
+  const initialError = error
+    ? `Authorization failed: ${error}. You may have denied the request.`
+    : !code
+      ? 'No authorization code found in URL.'
+      : !stateParam
+        ? 'Authorization failed: invalid state parameter. Please try connecting again.'
+        : null;
+  const [status, setStatus] = useState(initialError ?? 'Exchanging authorization code securely…');
 
   useEffect(() => {
-    if (error) {
-      setStatus(`Authorization failed: ${error}. You may have denied the request.`);
-      return;
-    }
-
-    if (!code) {
-      setStatus('No authorization code found in URL.');
-      return;
-    }
-
-    if (!stateParam) {
-      setStatus('Authorization failed: invalid state parameter. Please try connecting again.');
-      return;
-    }
-
-    setStatus('Exchanging authorization code securely…');
+    if (initialError || !code || !stateParam) return;
 
     fetch('/api/rwgps/exchange', {
       method: 'POST',
@@ -47,7 +39,7 @@ function RwgpsAuthCallback() {
       .catch((err) => {
         setStatus('Network error during token exchange: ' + err.message);
       });
-  }, [code, error, stateParam, router]);
+  }, [code, initialError, stateParam, router]);
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-white px-4 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
