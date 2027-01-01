@@ -47,6 +47,13 @@ export function SegmentedControl<T extends string>({
   );
 }
 
+export function formatAppVersion(version?: string, commit?: string): string {
+  const parts: string[] = [];
+  if (version) parts.push(`v${version}`);
+  if (commit) parts.push(commit.slice(0, 7));
+  return parts.join(' · ');
+}
+
 export function ErrorMessage({ children }: { children: React.ReactNode }) {
   return (
     <p role="alert" className="mt-2 text-sm text-red-600 dark:text-red-400">
