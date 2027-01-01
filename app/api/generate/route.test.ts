@@ -28,7 +28,7 @@ describe('POST /api/generate', () => {
   it.each([
     ['missing fields', { startLat: 40 }],
     ['an unknown ride type', { ...BODY, rideType: 'boat' }],
-    ['a negative warm-up', { ...BODY, approachDistanceKm: -1 }],
+    ['a negative ride to the course', { ...BODY, approachDistanceKm: -1 }],
     ['an empty race', { ...BODY, raceProfile: [] }],
     ['a race that goes nowhere', { ...BODY, raceProfile: [BODY.raceProfile[0], BODY.raceProfile[0]] }],
   ])('rejects %s', async (_, body) => {

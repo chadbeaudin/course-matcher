@@ -7,7 +7,7 @@ Upload the GPX file for a race you're training for, and course-matcher generates
 ## How it works
 
 1. Drop in your race's GPX file to see its distance, climbing and elevation profile.
-2. Pick where you'll start: search for an address, use your location, or click the map. Choose mostly paved, mostly gravel, or any mix, and optionally a warm-up distance to get out of town before the match begins.
+2. Pick where you'll start: search for an address, use your location, or click the map. Choose mostly paved, mostly gravel, or any mix, and optionally how far you're willing to ride from your start before the course begins, for example to get out of a city first.
 3. Get up to three loops on real roads, each scored on how closely its distance, climbing, steepness and hill placement match the race.
 4. Compare them on the map and against the race's elevation profile, then download the GPX or send it to RideWithGPS.
 

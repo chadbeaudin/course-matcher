@@ -90,6 +90,15 @@ describe('generateCandidateRoutes', () => {
     expect(computeRouteStats(best.points).distanceKm).toBeCloseTo(best.totalDistanceKm, 3);
   }, 60000);
 
+  it('never rides further to the course than the limit', async () => {
+    const routes = await generate({ approachDistanceKm: 3, candidateCount: 8 });
+    for (const route of routes) {
+      expect(route.approachDistanceKm).toBeLessThanOrEqual(3);
+      expect(route.totalDistanceKm - route.matchedDistanceKm).toBeLessThanOrEqual(6);
+    }
+    expect(Math.max(...routes.map((r) => r.approachDistanceKm))).toBeGreaterThan(2);
+  }, 60000);
+
   it('reports progress through each stage', async () => {
     const onProgress = jest.fn();
     await generate({ onProgress });
