@@ -58,6 +58,8 @@ export interface GenerateOptions {
   candidateCount?: number;
   /** Varies the search, so asking again turns up different routes. */
   seed?: number;
+  /** Caps search time on slow servers; without a cap, a seed always finds the same routes. */
+  searchBudgetMs?: number;
   onProgress?: (progress: GenerateProgress) => void;
   signal?: AbortSignal;
 }
@@ -93,6 +95,7 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
   const { start, raceProfile, rideType, approachDistanceKm = 0, candidateCount = 3, onProgress, signal } = options;
   const race = signatureOfProfile(raceProfile);
   const random = seededRandom(options.seed ?? 1);
+  const searchBudgetMs = options.searchBudgetMs ?? SEARCH_BUDGET_MS;
   if (race.distanceKm > MAX_RACE_KM) {
     throw new Error('This course is too long to match in one ride. Try uploading a single stage.');
   }
@@ -125,7 +128,7 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
   const found: { loop: Loop; anchor: number }[] = [];
   for (const [i, { bearing, anchor }] of approaches.entries()) {
     const search = new LoopSearch(network, race, anchor, random);
-    const loop = await search.run(bearing, SEARCH_BUDGET_MS / SEARCH_DIRECTIONS, (fraction) => {
+    const loop = await search.run(bearing, searchBudgetMs / SEARCH_DIRECTIONS, (fraction) => {
       signal?.throwIfAborted();
       onProgress?.({ stage: 'search', fraction: (i + fraction) / SEARCH_DIRECTIONS });
     });

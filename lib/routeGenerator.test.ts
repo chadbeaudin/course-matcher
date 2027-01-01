@@ -24,7 +24,14 @@ const race = (gainPerHillM: number) =>
   }));
 
 const generate = (options: Partial<GenerateOptions> = {}) =>
-  generateCandidateRoutes({ start: START, raceProfile: race(75), rideType: 'road', ...options });
+  generateCandidateRoutes({
+    start: START,
+    raceProfile: race(75),
+    rideType: 'road',
+    // A wall-clock cap would make results depend on how busy the machine is.
+    searchBudgetMs: Infinity,
+    ...options,
+  });
 
 function repeatedShare(points: TrackPoint[]): number {
   const seen = new Set<string>();
@@ -57,19 +64,23 @@ describe('generateCandidateRoutes', () => {
     expect(Math.abs(best.matchedDistanceKm - 20) / 20).toBeLessThan(0.05);
     expect(Math.abs(best.matchedElevationGainM - 300) / 300).toBeLessThan(0.15);
     expect(repeatedShare(best.points)).toBeLessThan(0.15);
-  }, 30000);
+  }, 60000);
 
   it('reports numbers that agree with the track it returns', async () => {
     const [best] = await generate();
     const stats = computeRouteStats(best.points.slice(best.matchedRange.start, best.matchedRange.end));
     expect(stats.distanceKm).toBeCloseTo(best.matchedDistanceKm, 3);
     expect(Math.abs(stats.elevationGainM - best.matchedElevationGainM)).toBeLessThan(2);
-  }, 30000);
+  }, 60000);
+
+  it('finds the same routes again for the same seed', async () => {
+    expect(await generate({ seed: 7 })).toEqual(await generate({ seed: 7 }));
+  }, 60000);
 
   it('orders routes best match first', async () => {
     const scores = (await generate()).map((r) => r.match.overall);
     expect(scores).toEqual(scores.slice().sort((a, b) => b - a));
-  }, 30000);
+  }, 60000);
 
   it('keeps the ride out and back separate from the matched course', async () => {
     const [best] = await generate({ approachDistanceKm: 2 });
@@ -77,14 +88,14 @@ describe('generateCandidateRoutes', () => {
     expect(best.matchedRange.start).toBeGreaterThan(0);
     expect(best.totalDistanceKm).toBeCloseTo(best.matchedDistanceKm + best.approachDistanceKm * 2, 1);
     expect(computeRouteStats(best.points).distanceKm).toBeCloseTo(best.totalDistanceKm, 3);
-  }, 30000);
+  }, 60000);
 
   it('reports progress through each stage', async () => {
     const onProgress = jest.fn();
     await generate({ onProgress });
     const stages = onProgress.mock.calls.map(([p]) => p.stage);
     expect(Array.from(new Set(stages))).toEqual(['roads', 'terrain', 'search']);
-  }, 30000);
+  }, 60000);
 
   it('stops searching once cancelled', async () => {
     const controller = new AbortController();
