@@ -32,6 +32,12 @@ describe('roadRules', () => {
     expect(cost(paved, 'road')).toBeLessThan(cost({ highway: 'primary' }, 'road'));
   });
 
+  it('treats paved and gravel roads equally for a mix', () => {
+    const cost = (surface: string) => roadRules({ highway: 'unclassified', surface }, 'mixed')!.costFactor;
+    expect(cost('gravel')).toBe(cost('asphalt'));
+    expect(cost('mud')).toBeGreaterThan(cost('gravel'));
+  });
+
   it('reads one-way rules, including bike exemptions', () => {
     expect(roadRules({ highway: 'residential', oneway: 'yes' }, 'road')!.oneWay).toBe(1);
     expect(roadRules({ highway: 'residential', oneway: '-1' }, 'road')!.oneWay).toBe(-1);

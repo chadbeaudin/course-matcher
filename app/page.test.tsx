@@ -142,11 +142,11 @@ describe('planning a ride', () => {
   it('remembers the start point and road type for next time', async () => {
     const { unmount } = render(<Home />);
     fireEvent.click(screen.getByText('map'));
-    fireEvent.click(screen.getByRole('button', { name: 'Gravel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mostly gravel' }));
     unmount();
 
     render(<Home />);
-    expect(screen.getByRole('button', { name: 'Gravel' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Mostly gravel' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText(/drag the pin/)).toBeInTheDocument();
   });
 
@@ -163,6 +163,21 @@ describe('planning a ride', () => {
 
     render(<Home />);
     expect(await screen.findByText(/like sample race/)).toBeInTheDocument();
+  });
+
+  it('explains each road option and requests routes with the chosen one', async () => {
+    mockRequestRoutes.mockResolvedValue([route()]);
+    render(<Home />);
+    expect(screen.getByText('Stays on pavement wherever it can.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Any mix' }));
+    expect(screen.getByText('Uses paved and gravel roads equally.')).toBeInTheDocument();
+
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    await screen.findByText(/like sample race/);
+    expect(mockRequestRoutes.mock.calls[0][0].rideType).toBe('mixed');
   });
 
   it('switches and remembers units', async () => {

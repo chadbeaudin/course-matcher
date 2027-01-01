@@ -34,7 +34,7 @@ export function SegmentedControl<T extends string>({
           type="button"
           aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
-          className={`flex-1 rounded px-3 py-1 ${
+          className={`flex-1 whitespace-nowrap rounded px-2 py-1 ${
             option.value === value
               ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900'
               : 'hover:bg-gray-100 dark:hover:bg-gray-800'

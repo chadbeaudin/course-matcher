@@ -3,7 +3,11 @@ import type { TrackPoint } from './gpx';
 import type { OSMWay } from './overpass';
 import type { ElevationAt } from './terrain';
 
-export type RideType = 'road' | 'gravel';
+/** Which surfaces to favor: pavement, either one equally, or gravel. */
+export type RideType = 'road' | 'mixed' | 'gravel';
+
+export const isRideType = (value: unknown): value is RideType =>
+  value === 'road' || value === 'mixed' || value === 'gravel';
 
 const KM_PER_DEGREE = 111.195;
 const MAX_POINT_SPACING_KM = 0.05;
@@ -29,6 +33,10 @@ const ROAD_COST: Record<RideType, Record<string, number>> = {
   road: {
     cycleway: 1, tertiary: 1, unclassified: 1, living_street: 1.2, residential: 1.2,
     path: 1.3, footway: 1.5, secondary: 1.3, primary: 2, trunk: 4, track: 6,
+  },
+  mixed: {
+    cycleway: 1, tertiary: 1, unclassified: 1, track: 1.2, living_street: 1.2, residential: 1.2,
+    path: 1.3, footway: 1.5, secondary: 1.3, primary: 2, trunk: 4,
   },
   gravel: {
     track: 1, unclassified: 1.2, tertiary: 1.4, cycleway: 1.3, living_street: 1.5, residential: 1.5,
