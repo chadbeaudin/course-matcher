@@ -216,22 +216,12 @@ export default function Home() {
               </Step>
               <Step title="Where you'll start">
                 <StartPicker start={start} onChange={handleStartChange} />
-              </Step>
-              <Step title="Roads">
-                <SegmentedControl
-                  label="Road type"
-                  options={ROAD_OPTIONS}
-                  value={rideType}
-                  onChange={handleRideTypeChange}
-                />
-                <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
-                  {ROAD_OPTIONS.find((option) => option.value === rideType)?.description}
-                </p>
                 <label className="mt-3 flex items-center justify-between gap-3 text-sm">
                   <span>
-                    Warm-up distance
+                    Max ride to the course
                     <span className="block text-gray-600 dark:text-gray-400">
-                      Ride out of town before the match begins
+                      How far you&apos;re willing to ride from your start before the course begins. Use 0 to begin right
+                      there.
                     </span>
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
@@ -246,6 +236,17 @@ export default function Home() {
                     {distanceUnitLabel(unitSystem)}
                   </span>
                 </label>
+              </Step>
+              <Step title="Roads">
+                <SegmentedControl
+                  label="Road type"
+                  options={ROAD_OPTIONS}
+                  value={rideType}
+                  onChange={handleRideTypeChange}
+                />
+                <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
+                  {ROAD_OPTIONS.find((option) => option.value === rideType)?.description}
+                </p>
               </Step>
             </>
           )}

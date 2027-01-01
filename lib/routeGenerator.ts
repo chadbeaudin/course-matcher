@@ -22,6 +22,9 @@ const MIN_REACH_KM = 3;
 const MAX_REACH_KM = 24;
 
 const MAX_RACE_KM = 300;
+// Straight-line distances to try for the ride to the course, as shares of its limit, until
+// one is within the limit by road.
+const APPROACH_REACHES = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2];
 
 const SEARCH_DIRECTIONS = 8;
 const ROUNDS_PER_DIRECTION = 1500;
@@ -53,7 +56,7 @@ export interface GenerateOptions {
   start: LatLon;
   raceProfile: { distanceKm: number; elevationM: number }[];
   rideType: RideType;
-  /** Distance to ride out from the start before the matched course begins (e.g. to clear a city). */
+  /** The furthest to ride from the start before the matched course begins (e.g. to clear a city). */
   approachDistanceKm?: number;
   candidateCount?: number;
   /** Varies the search, so asking again turns up different routes. */
@@ -120,7 +123,7 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
     const bearing = bearingOffset + (360 / SEARCH_DIRECTIONS) * i;
     const anchor =
       approachDistanceKm > 0
-        ? network.nearestNode(destinationPoint(start, approachDistanceKm / ROAD_WINDING_FACTOR, bearing))
+        ? courseStart(network, startNode, approachDistanceKm, bearing)
         : startNode;
     return { bearing, anchor };
   });
@@ -149,6 +152,17 @@ export async function generateCandidateRoutes(options: GenerateOptions): Promise
   return chosen
     .map(({ loop, anchor }) => toCandidate(network, startNode, anchor, loop))
     .sort((a, b) => b.match.overall - a.match.overall);
+}
+
+/** Where the course could begin in a given direction: as far out as the limit allows by road. */
+function courseStart(network: RoadNetwork, startNode: number, maxKm: number, bearing: number): number {
+  for (const reach of APPROACH_REACHES) {
+    const node = network.nearestNode(destinationPoint(network.nodePosition(startNode), maxKm * reach, bearing));
+    const outKm = trackLengthKm(network, network.findPath(startNode, node));
+    const backKm = trackLengthKm(network, network.findPath(node, startNode));
+    if (Math.max(outKm, backKm) <= maxKm) return node;
+  }
+  return startNode;
 }
 
 function toCandidate(network: RoadNetwork, startNode: number, anchor: number, loop: Loop): RouteCandidate {

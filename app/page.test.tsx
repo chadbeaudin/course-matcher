@@ -185,6 +185,18 @@ describe('planning a ride', () => {
     expect(mockRequestRoutes.mock.calls[0][0].rideType).toBe('mixed');
   });
 
+  it('sends how far the rider will go to reach the course', async () => {
+    mockRequestRoutes.mockResolvedValue([route()]);
+    render(<Home />);
+    fireEvent.change(screen.getByLabelText(/max ride to the course/i), { target: { value: '5' } });
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    await screen.findByText(/like sample race/);
+    expect(mockRequestRoutes.mock.calls[0][0].approachDistanceKm).toBe(5);
+  });
+
   it('switches and remembers units', async () => {
     render(<Home />);
     uploadRace();
