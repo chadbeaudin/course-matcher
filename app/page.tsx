@@ -180,7 +180,7 @@ export default function Home() {
 
   const missing = !race ? 'Add your race to get started.' : !start ? 'Choose where you want to start.' : null;
 
-  const appVersion = formatAppVersion(process.env.NEXT_PUBLIC_APP_VERSION, process.env.NEXT_PUBLIC_APP_COMMIT);
+  const appVersion = formatAppVersion(process.env.NEXT_PUBLIC_APP_VERSION);
 
   return (
     <div className="flex min-h-screen flex-col md:h-screen md:flex-row">

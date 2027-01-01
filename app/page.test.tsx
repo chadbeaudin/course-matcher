@@ -214,23 +214,18 @@ describe('planning a ride', () => {
     expect(localStorage.getItem('course-matcher:theme')).toBe('dark');
   });
 
-  it('displays the app version and commit in the header', () => {
-    expect(formatAppVersion('0.1.0', '330b9b9abcdef')).toBe('v0.1.0 · 330b9b9');
-    expect(formatAppVersion('0.1.0', '')).toBe('v0.1.0');
-    expect(formatAppVersion('', '')).toBe('');
+  it('displays the app version in the header', () => {
+    expect(formatAppVersion('0.1.1')).toBe('v0.1.1');
+    expect(formatAppVersion('')).toBe('');
 
     const origVersion = process.env.NEXT_PUBLIC_APP_VERSION;
-    const origCommit = process.env.NEXT_PUBLIC_APP_COMMIT;
-    process.env.NEXT_PUBLIC_APP_VERSION = '0.1.0';
-    process.env.NEXT_PUBLIC_APP_COMMIT = '330b9b9';
+    process.env.NEXT_PUBLIC_APP_VERSION = '0.1.1';
     try {
       render(<Home />);
-      expect(screen.getByLabelText('App version')).toHaveTextContent('v0.1.0 · 330b9b9');
+      expect(screen.getByLabelText('App version')).toHaveTextContent('v0.1.1');
     } finally {
       if (origVersion === undefined) delete process.env.NEXT_PUBLIC_APP_VERSION;
       else process.env.NEXT_PUBLIC_APP_VERSION = origVersion;
-      if (origCommit === undefined) delete process.env.NEXT_PUBLIC_APP_COMMIT;
-      else process.env.NEXT_PUBLIC_APP_COMMIT = origCommit;
     }
   });
 
