@@ -1,27 +1,27 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { TrackPoint } from '@/lib/gpx';
 import RouteNameDialog from './RouteNameDialog';
 import RwgpsConnectDialog from './RwgpsConnectDialog';
 import RwgpsSuccessDialog from './RwgpsSuccessDialog';
 
-/** The "send to RideWithGPS" flow: connect the account if needed, confirm a name, upload. */
+function readStoredAccessToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = localStorage.getItem('rwgps_settings');
+    const token = saved ? JSON.parse(saved)?.accessToken : null;
+    return typeof token === 'string' && token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 export function useRwgpsExport({ points, defaultName }: { points: TrackPoint[] | null; defaultName: string }) {
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [accessToken] = useState<string | null>(readStoredAccessToken);
   const [step, setStep] = useState<'idle' | 'connect' | 'name' | 'sending'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [routeUrl, setRouteUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem('rwgps_settings');
-      const token = saved ? JSON.parse(saved)?.accessToken : null;
-      setAccessToken(typeof token === 'string' && token.length > 0 ? token : null);
-    } catch {
-      setAccessToken(null);
-    }
-  }, []);
 
   async function upload(name: string) {
     setStep('sending');
