@@ -79,6 +79,9 @@ export function parseGpx(xml: string): TrackPoint[] {
     const lon = parseFloat(node.getAttribute('lon') ?? '');
     const eleNode = node.querySelector('ele');
     const ele = eleNode ? parseFloat(eleNode.textContent ?? '0') : 0;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(ele) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      throw new Error('Invalid coordinates in GPX file');
+    }
     return { lat, lon, ele };
   });
 }
@@ -124,14 +127,16 @@ export function totalGainM(elevations: Float64Array): number {
   return gainM;
 }
 
-/** Moving average whose window shrinks toward the ends, so start and finish elevations are preserved. */
 function smoothElevations(values: Float64Array): Float64Array {
-  const runningSum = new Float64Array(values.length + 1);
-  for (let i = 0; i < values.length; i++) runningSum[i + 1] = runningSum[i] + values[i];
-  return values.map((_, i) => {
-    const half = Math.min(SMOOTHING_HALF_WINDOW, i, values.length - 1 - i);
-    return (runningSum[i + half + 1] - runningSum[i - half]) / (2 * half + 1);
-  });
+  const n = values.length;
+  const runningSum = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) runningSum[i + 1] = runningSum[i] + values[i];
+  const smoothed = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const half = Math.min(SMOOTHING_HALF_WINDOW, i, n - 1 - i);
+    smoothed[i] = (runningSum[i + half + 1] - runningSum[i - half]) / (2 * half + 1);
+  }
+  return smoothed;
 }
 
 const MIN_CLIMB_GAIN_M = 15;
@@ -211,13 +216,14 @@ export function resampleProfile(profile: ProfilePoint[], binDistancesKm: number[
   });
 }
 
-export function computeRouteStats(points: TrackPoint[]): RouteStats {
+function buildMeasuredProfile(points: TrackPoint[]) {
   const raw: ProfilePoint[] = [];
   let travelledKm = 0;
-  points.forEach((p, i) => {
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
     if (i > 0) travelledKm += haversineKm(points[i - 1], p);
     raw.push({ distanceKm: travelledKm, elevationM: p.ele, lat: p.lat, lon: p.lon });
-  });
+  }
 
   const { distanceKm, elevationGainM, elevations, stepKm } = measureProfile(
     raw.map((p) => p.distanceKm),
@@ -225,6 +231,14 @@ export function computeRouteStats(points: TrackPoint[]): RouteStats {
   );
   const binsKm = Array.from(elevations, (_, i) => Math.min(i * stepKm, distanceKm));
   const profile = resampleProfile(raw, binsKm).map((p, i) => ({ ...p!, elevationM: elevations[i] }));
+  return { profile, distanceKm, elevationGainM };
+}
 
+export function computeElevationProfile(points: TrackPoint[]): ProfilePoint[] {
+  return buildMeasuredProfile(points).profile;
+}
+
+export function computeRouteStats(points: TrackPoint[]): RouteStats {
+  const { profile, distanceKm, elevationGainM } = buildMeasuredProfile(points);
   return { profile, distanceKm, elevationGainM, climbSegments: segmentClimbs(profile) };
 }

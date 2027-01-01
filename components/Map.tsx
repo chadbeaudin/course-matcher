@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useRef } from 'react';
+import { Fragment, useEffect, useMemo, useRef } from 'react';
 import { MapContainer, TileLayer, Polyline, Marker, useMap, useMapEvents } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
@@ -84,22 +84,18 @@ function FitRouteBounds({ routeOptions }: { routeOptions: RouteOption[] }) {
   return null;
 }
 
+const HOVER_ICON = L.divIcon({
+  className: '',
+  html: '<div style="width:16px;height:16px;background:#f59e0b;border:3px solid white;border-radius:50%;box-shadow:0 0 8px rgba(0,0,0,0.5);"></div>',
+  iconSize: [16, 16],
+  iconAnchor: [8, 8],
+});
+
 function HoverMarker({ point }: { point: LatLon | null | undefined }) {
   if (!point) return null;
-  const icon = L.divIcon({
-    className: '',
-    html: '<div style="width:16px;height:16px;background:#f59e0b;border:3px solid white;border-radius:50%;box-shadow:0 0 8px rgba(0,0,0,0.5);"></div>',
-    iconSize: [16, 16],
-    iconAnchor: [8, 8],
-  });
-  return <Marker position={[point.lat, point.lon]} icon={icon} zIndexOffset={1000} interactive={false} />;
+  return <Marker position={[point.lat, point.lon]} icon={HOVER_ICON} zIndexOffset={1000} interactive={false} />;
 }
 
-/**
- * Tracks the mouse over the whole map and, when near `route`, reports the
- * closest point on it via `onRouteHover` — segment-projected, so it works
- * between vertices rather than only snapping to route points.
- */
 function RouteHoverTracker({
   route,
   onRouteHover,
@@ -111,14 +107,49 @@ function RouteHoverTracker({
   const lastRef = useRef<LatLon | null>(null);
 
   useEffect(() => {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLon = Infinity;
+    let maxLon = -Infinity;
+    for (let i = 0; i < route.length; i++) {
+      const [lat, lon] = route[i];
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lon < minLon) minLon = lon;
+      if (lon > maxLon) maxLon = lon;
+    }
+
+    let rafId: number | null = null;
+    let pendingEvent: L.LeafletMouseEvent | null = null;
+
     const clearHover = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingEvent = null;
       if (lastRef.current !== null) {
         lastRef.current = null;
         onRouteHover(null);
       }
     };
 
-    const handleMove = (e: L.LeafletMouseEvent) => {
+    const processMove = () => {
+      rafId = null;
+      const e = pendingEvent;
+      if (!e || route.length < 2) return;
+
+      const paddingDeg = 0.05;
+      if (
+        e.latlng.lat < minLat - paddingDeg ||
+        e.latlng.lat > maxLat + paddingDeg ||
+        e.latlng.lng < minLon - paddingDeg ||
+        e.latlng.lng > maxLon + paddingDeg
+      ) {
+        clearHover();
+        return;
+      }
+
       const cosLat = Math.cos((e.latlng.lat * Math.PI) / 180);
       const cx = e.latlng.lng * cosLat;
       const cy = e.latlng.lat;
@@ -161,9 +192,15 @@ function RouteHoverTracker({
       }
     };
 
+    const handleMove = (e: L.LeafletMouseEvent) => {
+      pendingEvent = e;
+      if (rafId === null) rafId = requestAnimationFrame(processMove);
+    };
+
     map.on('mousemove', handleMove);
     map.on('mouseout', clearHover);
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       map.off('mousemove', handleMove);
       map.off('mouseout', clearHover);
     };
@@ -185,6 +222,10 @@ export default function Map({
 }: MapProps) {
   const highlighted = routeOptions.find((option) => option.id === highlightedRouteId);
   const others = routeOptions.filter((option) => option !== highlighted);
+  const highlightedMatchedPoints = useMemo(
+    () => (highlighted ? highlighted.points.slice(highlighted.matchedRange.start, highlighted.matchedRange.end) : null),
+    [highlighted]
+  );
 
   return (
     <MapContainer center={center} zoom={zoom} className="h-full w-full">
@@ -225,7 +266,9 @@ export default function Map({
         </Fragment>
       ))}
       {highlighted && <HighlightedRoute key={`highlighted-${highlighted.id}`} route={highlighted} />}
-      {highlighted && <RouteHoverTracker route={highlighted.points} onRouteHover={onRouteHover} />}
+      {highlightedMatchedPoints && (
+        <RouteHoverTracker route={highlightedMatchedPoints} onRouteHover={onRouteHover} />
+      )}
       <HoverMarker point={hoveredPoint} />
     </MapContainer>
   );

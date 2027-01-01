@@ -48,4 +48,31 @@ describe('loadTerrain', () => {
     (global.fetch as jest.Mock).mockRejectedValue(new Error('network'));
     await expect(loadTerrain(BBOX)).rejects.toThrow('Elevation data is unavailable');
   });
+
+  it('rejects bounding boxes that require too many terrain tiles', async () => {
+    const huge = { south: 25, west: -120, north: 45, east: -80 };
+    await expect(loadTerrain(huge)).rejects.toThrow('too large');
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('stops loading tiles when cancelled and bounds concurrent fetches', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(loadTerrain(BBOX, controller.signal)).rejects.toBeDefined();
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    const tileBytes = new Uint8Array(rampTile(1500));
+    let inFlight = 0;
+    let peak = 0;
+    (global.fetch as jest.Mock).mockImplementation(async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return new Response(tileBytes);
+    });
+    await loadTerrain({ south: 39.8, west: -105.6, north: 40.2, east: -105.0 });
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(12);
+  });
 });

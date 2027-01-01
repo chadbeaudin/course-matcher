@@ -8,22 +8,33 @@ interface ExportRequestBody {
   accessToken: string;
 }
 
+const MAX_EXPORT_POINTS = 100_000;
+const MAX_ROUTE_NAME_LENGTH = 200;
+
+const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
 function isValidBody(body: unknown): body is ExportRequestBody {
   if (typeof body !== 'object' || body === null) return false;
   const b = body as Record<string, unknown>;
   return (
     Array.isArray(b.points) &&
     b.points.length > 0 &&
+    b.points.length <= MAX_EXPORT_POINTS &&
     b.points.every(
       (p) =>
         typeof p === 'object' &&
         p !== null &&
-        typeof (p as TrackPoint).lat === 'number' &&
-        typeof (p as TrackPoint).lon === 'number' &&
-        typeof (p as TrackPoint).ele === 'number'
+        isFiniteNum((p as TrackPoint).lat) &&
+        (p as TrackPoint).lat >= -90 &&
+        (p as TrackPoint).lat <= 90 &&
+        isFiniteNum((p as TrackPoint).lon) &&
+        (p as TrackPoint).lon >= -180 &&
+        (p as TrackPoint).lon <= 180 &&
+        isFiniteNum((p as TrackPoint).ele)
     ) &&
     typeof b.name === 'string' &&
     b.name.trim().length > 0 &&
+    b.name.trim().length <= MAX_ROUTE_NAME_LENGTH &&
     typeof b.accessToken === 'string' &&
     b.accessToken.length > 0
   );

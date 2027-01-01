@@ -4,7 +4,8 @@ jest.mock('./terrain');
 import { computeRouteStats, type TrackPoint } from './gpx';
 import { haversineKm } from './geo';
 import { fetchOsmWays } from './overpass';
-import { generateCandidateRoutes, type GenerateOptions } from './routeGenerator';
+import { RoadNetwork } from './roadNetwork';
+import { generateCandidateRoutes, MAX_APPROACH_KM, type GenerateOptions } from './routeGenerator';
 import { loadTerrain } from './terrain';
 import { makeGridWays } from './testFixtures';
 
@@ -127,4 +128,25 @@ describe('generateCandidateRoutes', () => {
     mockTerrain.mockRejectedValue(new Error('Elevation data is unavailable right now.'));
     await expect(generate()).rejects.toThrow('Elevation data is unavailable');
   });
+
+  it('rejects excessive approach distances and forwards signal to data loaders', async () => {
+    await expect(generate({ approachDistanceKm: MAX_APPROACH_KM + 1 })).rejects.toThrow(/between 0 and 50/);
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(generate({ signal: controller.signal })).rejects.toBeDefined();
+    expect(mockWays).not.toHaveBeenCalled();
+  });
+
+  it('reuses the built RoadNetwork across retries with the same roads and terrain', async () => {
+    const spy = jest.spyOn(RoadNetwork, 'fromWays');
+    const freshRoads = makeGridWays(11, 0.005);
+    mockWays.mockResolvedValue(freshRoads);
+    mockTerrain.mockResolvedValue(hills);
+
+    await generate({ raceProfile: race(40).slice(0, 101), searchBudgetMs: 100 });
+    await generate({ raceProfile: race(40).slice(0, 101), seed: 2, searchBudgetMs: 100 });
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+  }, 30000);
 });

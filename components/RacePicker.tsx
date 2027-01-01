@@ -6,6 +6,8 @@ import type { Race } from '@/lib/storage';
 import { formatDistance, formatElevation, type UnitSystem } from '@/lib/units';
 import { ErrorMessage } from './controls';
 
+const MAX_GPX_BYTES = 10 * 1024 * 1024;
+
 export default function RacePicker({
   race,
   unitSystem,
@@ -21,6 +23,10 @@ export default function RacePicker({
   async function loadFile(file: File | undefined) {
     if (!file) return;
     setError(null);
+    if (file.size > MAX_GPX_BYTES) {
+      setError('GPX file is too large (10 MB max).');
+      return;
+    }
     try {
       const stats = computeRouteStats(parseGpx(await file.text()));
       onChange({ name: file.name.replace(/\.gpx$/i, '').replace(/_/g, ' '), stats });

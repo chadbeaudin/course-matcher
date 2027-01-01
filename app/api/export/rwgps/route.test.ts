@@ -34,6 +34,11 @@ describe('POST /api/export/rwgps', () => {
     expect(mockUpload).not.toHaveBeenCalled();
   });
 
+  it('rejects non-finite coordinates or overly long route names', async () => {
+    expect((await POST(makeRequest({ points: [{ lat: NaN, lon: -105, ele: 0 }], name: 'R', accessToken: 't' }))).status).toBe(400);
+    expect((await POST(makeRequest({ points: validPoints, name: 'a'.repeat(201), accessToken: 't' }))).status).toBe(400);
+  });
+
   it('builds a GPX course and uploads it, returning the result', async () => {
     mockUpload.mockResolvedValue({ routeId: 42, routeUrl: 'https://ridewithgps.com/routes/42' });
 
