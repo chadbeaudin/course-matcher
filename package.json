@@ -10,12 +10,10 @@
     "test": "jest"
   },
   "dependencies": {
-    "@turf/distance": "^7.3.1",
     "clsx": "^2.1.0",
     "leaflet": "^1.9.4",
     "next": "^14.2.3",
-    "ngraph.graph": "^20.1.2",
-    "ngraph.path": "^1.6.1",
+    "pngjs": "^7.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-leaflet": "^4.2.1",
@@ -27,6 +25,7 @@
     "@types/jest": "^30.0.0",
     "@types/leaflet": "^1.9.8",
     "@types/node": "^20.12.7",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^18.3.1",
     "@types/react-dom": "^18.3.0",
     "autoprefixer": "^10.4.23",

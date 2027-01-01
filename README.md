@@ -6,10 +6,14 @@ Upload the GPX file for a race you're training for, and course-matcher generates
 
 ## How it works
 
-1. Upload your race's GPX file to see its distance, elevation gain, and elevation profile.
-2. Set a start location — click the map or use your current location. Optionally set how far you're willing to ride before the matched course starts, to get out of a city and into open roads first.
-3. Generate candidate routes near that start point, built from real roads (OpenStreetMap) and scored against your race's distance and elevation gain.
-4. Compare candidates on the map and elevation profile, pick the one you like.
+1. Drop in your race's GPX file to see its distance, climbing and elevation profile.
+2. Pick where you'll start: search for an address, use your location, or click the map. Choose paved or gravel, and optionally a warm-up distance to get out of town before the match begins.
+3. Get up to three loops on real roads, each scored on how closely its distance, climbing, steepness and hill placement match the race.
+4. Compare them on the map and against the race's elevation profile, then download the GPX or send it to RideWithGPS.
+
+## How matching works
+
+Roads near the start become a graph that respects one-way streets and bike access, with every road weighted by how pleasant it is for the chosen ride type. From eight directions, a simulated-annealing search (`lib/routeGenerator.ts`) nudges a handful of waypoints around, re-routes between them, and keeps what brings the whole loop closer to the race, while avoiding repeated roads, busy roads and needless turns. Race and route elevations go through the same resampling and smoothing (`lib/gpx.ts`), so their numbers are directly comparable.
 
 ## Stack
 
@@ -17,8 +21,8 @@ Upload the GPX file for a race you're training for, and course-matcher generates
 - Leaflet / React Leaflet for maps
 - Recharts for elevation profiles
 - [Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API) for OSM road data
-- `ngraph.graph` / `ngraph.path` for the road network graph and A* pathfinding
-- Elevation via [Open Topo Data](https://www.opentopodata.org/) (primary) and [Open-Meteo](https://open-meteo.com/) (fallback)
+- [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) for elevation
+- [Nominatim](https://nominatim.org/) for address search
 
 ## Getting started
 
@@ -29,7 +33,7 @@ npm run dev
 
 Open [http://localhost:3889](http://localhost:3889).
 
-Set `OVERPASS_URL` in `.env.local` to point at an Overpass API instance. Defaults to the public `https://overpass-api.de/api/interpreter` if unset — that's what production currently uses too, while a self-hosted instance finishes indexing.
+Set `OVERPASS_URL` in `.env.local` to use your own Overpass API instance. The public `https://overpass-api.de/api/interpreter` is the default, and the fallback when your instance is unreachable.
 
 Live at [race-course-matcher.vercel.app](https://race-course-matcher.vercel.app/).
 

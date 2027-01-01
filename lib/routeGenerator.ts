@@ -1,540 +1,386 @@
-import { RouteGraph, type PathResult } from './graph';
-import { fetchOsmWays } from './overpass';
-import { fetchElevations } from './elevation';
-import { buildElevationGrid, type ElevationGrid } from './elevationGrid';
-import { destinationPoint, boundingBox, haversineKm, type LatLon } from './geo';
+import { boundingBox, destinationPoint, type LatLon } from './geo';
+import { measureProfile, type TrackPoint } from './gpx';
 import {
-  computeRouteStats,
-  buildTargetGradeFn,
-  profileShapeError,
-  climbProfileError,
-  type TrackPoint,
-  type RouteStats,
-  type ProfilePoint,
-} from './gpx';
+  compareRides,
+  scoreMatch,
+  signatureOf,
+  signatureOfProfile,
+  type MatchErrors,
+  type MatchScore,
+  type RideSignature,
+} from './match';
+import { fetchOsmWays } from './overpass';
+import { RoadNetwork, edgeOf, reverseOf, type Arc, type RideType } from './roadNetwork';
+import { loadTerrain } from './terrain';
 
-// Scales profileShapeError (average absolute grade-percentage-point mismatch, typically
-// a few percent) down to be comparable with distanceError/elevationError (unitless
-// relative errors, typically 0-0.35), so shape mismatch meaningfully affects ranking
-// without swamping the existing distance/elevation-total signal.
-const SHAPE_ERROR_WEIGHT = 0.05;
-// Matching the race's actual climbs (lengths and grades) is the point of the app, so
-// climb mismatch outweighs the raw distance/elevation totals in ranking.
-const CLIMB_ERROR_WEIGHT = 2;
-// Coming up short means the ride doesn't deliver the target workout; running long is
-// easy to live with (or trim), so undershoot costs several times what overshoot does.
-const DISTANCE_UNDERSHOOT_PENALTY = 4;
-// A route this much shorter than the target isn't a usable substitute at all.
-const MAX_ACCEPTABLE_UNDERSHOOT = 0.12;
-// ...but never discard every option; if nothing clears the bar, still show the best few.
-const OVERSHOOT_TOLERANCE = 0.5;
-// Upper bound on hills strung into one tour, so a pathological pool can't spin forever.
-const MAX_TOUR_LEGS = 12;
-// Roads wind, so the ride home is longer than the straight line back; used to decide
-// when the tour has enough distance banked to start heading for the finish.
-const ROAD_WINDING_FACTOR = 1.35;
-// Candidates are independent, so score them concurrently rather than one at a time —
-// but each candidate's elevation fetch already sends its own requests to Open Topo
-// Data (rate-limit sensitive, hence capped at 1 in flight there), so scoring too many
-// candidates at once multiplies that provider's total concurrent load and can trip its
-// rate limit. This keeps overlap modest while still cutting wall-clock time well below
-// the fully-sequential sum.
-const MAX_CONCURRENT_CANDIDATE_SCORING = 2;
+// Roads wind, so a loop's road distance is longer than the circle its waypoints sit on.
+const ROAD_WINDING_FACTOR = 1.3;
+// How far from the matched course's start the search may roam, relative to the race's length.
+// A circular loop needs about a quarter; the cap keeps city downloads manageable.
+const REACH_PER_TARGET_KM = 0.27;
+const MIN_REACH_KM = 3;
+const MAX_REACH_KM = 24;
 
-/** Runs `fn` over `items`, at most `maxConcurrent` at a time, preserving result order. */
-async function mapWithConcurrency<T, R>(items: T[], maxConcurrent: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let nextIndex = 0;
+const MAX_RACE_KM = 300;
 
-  async function worker() {
-    while (nextIndex < items.length) {
-      const i = nextIndex++;
-      results[i] = await fn(items[i]);
-    }
-  }
+const SEARCH_DIRECTIONS = 8;
+const ROUNDS_PER_DIRECTION = 1500;
+const SEARCH_BUDGET_MS = 12000;
+const INITIAL_WAYPOINTS = 4;
+const MAX_WAYPOINTS = 12;
+const SUMMIT_OR_VALLEY_CHANCE = 0.4;
+const SUMMIT_OR_VALLEY_SAMPLES = 5;
+const START_TEMPERATURE = 0.25;
+const END_TEMPERATURE = 0.005;
+// Riding up a road, turning around and coming straight back only makes sense for a real climb.
+const MIN_OUT_AND_BACK_KM = 3;
+// Options sharing more road than this aren't a real choice.
+const MAX_SHARED_ROAD = 0.6;
 
-  await Promise.all(Array.from({ length: Math.min(maxConcurrent, items.length) }, worker));
-  return results;
-}
+const ERROR_WEIGHTS = {
+  // Coming up short doesn't deliver the workout; running long is easy to live with.
+  tooShort: 5,
+  tooLong: 4,
+  climbing: 2,
+  steepness: 1,
+  shape: 1,
+  repeatedRoad: 1.5,
+  roadCost: 0.4,
+  turnsPerKm: 0.3,
+};
 
 export interface GenerateOptions {
   start: LatLon;
-  targetDistanceKm: number;
-  targetElevationGainM: number;
-  /** Minimum distance to ride out from the start before the matched course begins (e.g. to clear a city). Default 0. */
+  raceProfile: { distanceKm: number; elevationM: number }[];
+  rideType: RideType;
+  /** Distance to ride out from the start before the matched course begins (e.g. to clear a city). */
   approachDistanceKm?: number;
-  /** The race's full elevation profile. When provided, the matched-course legs are routed to follow its climbs/descents, not just its total distance and gain. */
-  targetProfile?: ProfilePoint[];
   candidateCount?: number;
-  bearingSteps?: number;
+  /** Varies the search, so asking again turns up different routes. */
+  seed?: number;
+  onProgress?: (progress: GenerateProgress) => void;
+  signal?: AbortSignal;
+}
+
+export interface GenerateProgress {
+  stage: 'roads' | 'terrain' | 'search';
+  /** 0-1 through the current stage, when known. */
+  fraction?: number;
 }
 
 export interface RouteCandidate {
   /** Full ride: approach out + matched course + approach back. */
   points: TrackPoint[];
-  stats: RouteStats;
-  /** Stats of just the matched-course portion (excludes the approach legs) — what's scored against the race. */
-  matchedStats: RouteStats;
-  /** Actual road distance ridden to reach where the matched course starts. */
-  approachDistanceKm: number;
-  /** Index range within `points` covering just the matched course (for map styling). */
+  /** Index range within `points` covering just the matched course. */
   matchedRange: { start: number; end: number };
-  bearingDeg: number;
-  /** Lower is better: relative distance error + relative elevation-gain error, based on matchedStats. */
-  score: number;
-}
-
-/** What `/api/generate` actually sends the client — a trimmed subset of RouteCandidate's fields, since the full shape duplicates `points` across `stats`/`matchedStats` and includes server-only-scoring fields the UI never reads. */
-export interface ClientRouteCandidate {
-  points: TrackPoint[];
-  stats: { distanceKm: number };
-  matchedStats: { distanceKm: number; elevationGainM: number; profile: ProfilePoint[] };
-  approachDistanceKm: number;
-}
-
-interface RawCandidate {
-  fullPoints: LatLon[];
-  approachPointCount: number;
-  matchedPointCount: number;
-  approachDistanceKm: number;
+  totalDistanceKm: number;
+  /** Distance and gain of the matched course only, excluding the approach legs. */
   matchedDistanceKm: number;
-  bearingDeg: number;
+  matchedElevationGainM: number;
+  approachDistanceKm: number;
+  match: MatchScore;
+}
+
+interface Loop {
+  arcs: Arc[];
+  distanceKm: number;
+  elevationGainM: number;
+  errors: MatchErrors;
+  energy: number;
 }
 
 export async function generateCandidateRoutes(options: GenerateOptions): Promise<RouteCandidate[]> {
-  const { start, targetDistanceKm, targetElevationGainM, targetProfile } = options;
-  const approachDistanceKm = options.approachDistanceKm ?? 0;
-  const candidateCount = options.candidateCount ?? 3;
-  const bearingSteps = options.bearingSteps ?? 8;
+  const { start, raceProfile, rideType, approachDistanceKm = 0, candidateCount = 3, onProgress, signal } = options;
+  const race = signatureOfProfile(raceProfile);
+  const random = seededRandom(options.seed ?? 1);
+  if (race.distanceKm > MAX_RACE_KM) {
+    throw new Error('This course is too long to match in one ride. Try uploading a single stage.');
+  }
 
-  const oneWayTargetKm = targetDistanceKm / 2;
-  // Pad generously since real road paths wind more than the straight-line distance,
-  // but cap it so the search area (and graph size) stays bounded for long target distances.
-  const MAX_BBOX_RADIUS_KM = 24.14; // 15 miles
-  const bboxRadiusKm = Math.min(Math.max((approachDistanceKm + oneWayTargetKm) * 1.5, 1), MAX_BBOX_RADIUS_KM);
-  const bbox = boundingBox(start, bboxRadiusKm);
+  const reachKm = Math.min(MAX_REACH_KM, Math.max(MIN_REACH_KM, race.distanceKm * REACH_PER_TARGET_KM));
+  const bbox = boundingBox(start, reachKm + approachDistanceKm);
 
+  onProgress?.({ stage: 'roads' });
+  const terrainLoading = loadTerrain(boundingBox(start, reachKm + approachDistanceKm + 2));
+  terrainLoading.catch(() => undefined);
   const ways = await fetchOsmWays(bbox);
-  if (ways.length === 0) {
-    throw new Error('No road data found near the start location');
+
+  onProgress?.({ stage: 'terrain' });
+  const network = RoadNetwork.fromWays(ways, rideType, await terrainLoading);
+  if (network.isEmpty) {
+    throw new Error('No rideable roads found near the start location. Try moving the start point.');
   }
 
-  const graph = RouteGraph.fromWays(ways);
-  const startNodeId = graph.findClosestNode(start);
-  if (!startNodeId) {
-    throw new Error('Could not find a road near the start location');
-  }
-
-  const targetGradeAt = targetProfile && targetProfile.length > 1 ? buildTargetGradeFn(targetProfile) : null;
-  const elevationGrid: ElevationGrid | null = targetGradeAt ? await buildElevationGrid(bbox) : null;
-
-  const rawCandidates: RawCandidate[] =
-    elevationGrid && targetGradeAt && targetProfile
-      ? generateHillTourCandidates({
-          graph,
-          startNodeId,
-          start,
-          approachDistanceKm,
-          oneWayTargetKm,
-          elevationGrid,
-          targetGradeAt,
-          targetProfile,
-          targetDistanceKm,
-          attempts: bearingSteps,
-        })
-      : generateBearingCandidates({
-          graph,
-          startNodeId,
-          start,
-          approachDistanceKm,
-          oneWayTargetKm,
-          bearingSteps,
-        });
-
-  if (rawCandidates.length === 0) {
-    throw new Error('Could not generate any candidate routes near the start location');
-  }
-
-  // Only spend elevation API calls on candidates that are plausibly close to the target.
-  // Asymmetric on purpose: a route that runs long can still be ridden (or trimmed),
-  // but one that falls well short can't deliver the target workout at all.
-  const withinTolerance = rawCandidates.filter((c) => {
-    const ratio = (c.matchedDistanceKm - targetDistanceKm) / targetDistanceKm;
-    return ratio >= -MAX_ACCEPTABLE_UNDERSHOOT && ratio <= OVERSHOOT_TOLERANCE;
+  const startNode = network.nearestNode(start);
+  const bearingOffset = random() * 360;
+  const approaches = Array.from({ length: SEARCH_DIRECTIONS }, (_, i) => {
+    const bearing = bearingOffset + (360 / SEARCH_DIRECTIONS) * i;
+    const anchor =
+      approachDistanceKm > 0
+        ? network.nearestNode(destinationPoint(start, approachDistanceKm / ROAD_WINDING_FACTOR, bearing))
+        : startNode;
+    return { bearing, anchor };
   });
-  const toScore = withinTolerance.length > 0 ? withinTolerance : rawCandidates;
 
-  const scored: RouteCandidate[] = await mapWithConcurrency(
-    toScore,
-    MAX_CONCURRENT_CANDIDATE_SCORING,
-    async (candidate): Promise<RouteCandidate> => {
-      const elevations = await fetchElevations(candidate.fullPoints);
-      const trackPoints: TrackPoint[] = candidate.fullPoints.map((p, i) => ({
-        lat: p.lat,
-        lon: p.lon,
-        ele: elevations[i] ?? 0,
-      }));
-      const stats = computeRouteStats(trackPoints);
-
-      const matchedStartIdx = candidate.approachPointCount > 0 ? candidate.approachPointCount - 1 : 0;
-      const matchedTrackPoints = trackPoints.slice(matchedStartIdx, matchedStartIdx + candidate.matchedPointCount);
-      const matchedStats = computeRouteStats(matchedTrackPoints);
-
-      const distanceError = relativeDistanceError(matchedStats.distanceKm, targetDistanceKm);
-      const elevationError =
-        targetElevationGainM > 0
-          ? Math.abs(matchedStats.elevationGainM - targetElevationGainM) / targetElevationGainM
-          : 0;
-      // Two routes can match total distance/elevation gain closely while climbing at
-      // completely different points along the way — penalize that mismatch too, so
-      // the recommended candidate is the one that actually tracks the target's climbs.
-      const shapeError = targetProfile ? profileShapeError(matchedStats.profile, targetProfile) * SHAPE_ERROR_WEIGHT : 0;
-      // Totals alone can't tell a few long steady climbs from many short steep ones —
-      // compare the climbs themselves, which is what makes the ride train like the race.
-      const climbError = targetProfile
-        ? climbProfileError(matchedStats.profile, targetProfile) * CLIMB_ERROR_WEIGHT
-        : 0;
-
-      return {
-        points: trackPoints,
-        stats,
-        matchedStats,
-        approachDistanceKm: candidate.approachDistanceKm,
-        matchedRange: { start: matchedStartIdx, end: matchedStartIdx + candidate.matchedPointCount },
-        bearingDeg: candidate.bearingDeg,
-        score: distanceError + elevationError + shapeError + climbError,
-      };
-    }
-  );
-
-  scored.sort((a, b) => a.score - b.score);
-  return dedupeSimilar(scored).slice(0, candidateCount);
-}
-
-interface BearingCandidateParams {
-  graph: RouteGraph;
-  startNodeId: string;
-  start: LatLon;
-  approachDistanceKm: number;
-  oneWayTargetKm: number;
-  bearingSteps: number;
-}
-
-/** Simple out-and-back candidates along evenly-spaced compass bearings, ignorant of terrain. Used when there's no target profile to steer by, or as a fallback if no hilly terrain is found nearby. */
-function generateBearingCandidates(params: BearingCandidateParams): RawCandidate[] {
-  const { graph, startNodeId, start, approachDistanceKm, oneWayTargetKm, bearingSteps } = params;
-  const rawCandidates: RawCandidate[] = [];
-
-  for (let i = 0; i < bearingSteps; i++) {
-    const bearingDeg = (360 / bearingSteps) * i;
-    const ringAnchor = approachDistanceKm > 0 ? destinationPoint(start, approachDistanceKm, bearingDeg) : start;
-
-    let ringNodeId = startNodeId;
-    let approachPoints: LatLon[] = [];
-    let approachActualKm = 0;
-
-    if (approachDistanceKm > 0) {
-      const candidateRingNodeId = graph.findClosestNode(ringAnchor);
-      if (!candidateRingNodeId || candidateRingNodeId === startNodeId) continue;
-
-      const approachPath = graph.findPath(startNodeId, candidateRingNodeId);
-      if (!approachPath) continue;
-
-      ringNodeId = candidateRingNodeId;
-      approachPoints = approachPath.points;
-      approachActualKm = approachPath.distanceKm;
-    }
-
-    const loopWaypoint = destinationPoint(ringAnchor, oneWayTargetKm, bearingDeg);
-    const loopWaypointNodeId = graph.findClosestNode(loopWaypoint);
-    if (!loopWaypointNodeId || loopWaypointNodeId === ringNodeId) continue;
-
-    const loopOut = graph.findPath(ringNodeId, loopWaypointNodeId);
-    if (!loopOut) continue;
-
-    // Penalize the outbound segments on the return leg so the loop mostly avoids backtracking.
-    const loopBack = graph.findPath(loopWaypointNodeId, ringNodeId, loopOut.segIds);
-    if (!loopBack) continue;
-
-    const matchedPoints = loopOut.points.concat(loopBack.points.slice(1));
-    const matchedDistanceKm = loopOut.distanceKm + loopBack.distanceKm;
-
-    const returnPoints = approachPoints.length > 0 ? approachPoints.slice().reverse().slice(1) : [];
-    const fullPoints =
-      approachPoints.length > 0
-        ? approachPoints.concat(matchedPoints.slice(1), returnPoints)
-        : matchedPoints;
-
-    rawCandidates.push({
-      fullPoints,
-      approachPointCount: approachPoints.length,
-      matchedPointCount: matchedPoints.length,
-      approachDistanceKm: approachActualKm,
-      matchedDistanceKm,
-      bearingDeg,
+  const found: { loop: Loop; anchor: number }[] = [];
+  for (const [i, { bearing, anchor }] of approaches.entries()) {
+    const search = new LoopSearch(network, race, anchor, random);
+    const loop = await search.run(bearing, SEARCH_BUDGET_MS / SEARCH_DIRECTIONS, (fraction) => {
+      signal?.throwIfAborted();
+      onProgress?.({ stage: 'search', fraction: (i + fraction) / SEARCH_DIRECTIONS });
     });
+    if (loop) found.push({ loop, anchor });
+  }
+  if (found.length === 0) {
+    throw new Error('Could not build a loop from this start location. Try moving the start point.');
   }
 
-  return rawCandidates;
+  found.sort((a, b) => a.loop.energy - b.loop.energy);
+  const chosen: typeof found = [];
+  for (const candidate of found) {
+    if (chosen.length === candidateCount) break;
+    if (chosen.every((other) => sharedRoad(network, candidate.loop, other.loop) <= MAX_SHARED_ROAD)) {
+      chosen.push(candidate);
+    }
+  }
+  return chosen
+    .map(({ loop, anchor }) => toCandidate(network, startNode, anchor, loop))
+    .sort((a, b) => b.match.overall - a.match.overall);
 }
 
-interface HillTourParams {
-  graph: RouteGraph;
-  startNodeId: string;
-  start: LatLon;
-  approachDistanceKm: number;
-  oneWayTargetKm: number;
-  elevationGrid: ElevationGrid;
-  targetGradeAt: (cumulativeKm: number) => number;
-  targetProfile: ProfilePoint[];
-  /** Road distance the matched course should cover — the tour grows until it can finish near this. */
-  targetDistanceKm: number;
-  /** How many different tours to attempt (mirrors bearingSteps for the fallback path). */
-  attempts: number;
-}
+function toCandidate(network: RoadNetwork, startNode: number, anchor: number, loop: Loop): RouteCandidate {
+  const outArcs = network.findPath(startNode, anchor);
+  const backArcs = network.findPath(anchor, startNode);
+  const out = network.trackFor(outArcs);
+  const back = network.trackFor(backArcs);
+  const matched = network.trackFor(loop.arcs);
 
-interface HillWaypoint {
-  id: string;
-  point: LatLon;
-  hilliness: number;
-}
+  const points = [...out.slice(0, -1), ...matched, ...back.slice(1)];
+  const matchedStart = Math.max(0, out.length - 1);
+  const approachDistanceKm = trackLengthKm(network, outArcs);
 
-/**
- * Candidates that chain together several of the hilliest reachable points into a loop,
- * rather than a single out-and-back along a blind compass bearing — so real climbs
- * scattered around the start (in any direction, at any distance within reach) can
- * actually be strung together into a route, instead of only being reachable if they
- * happen to sit on one of a handful of straight lines out from the start.
- */
-function generateHillTourCandidates(params: HillTourParams): RawCandidate[] {
-  const {
-    graph,
-    startNodeId,
-    start,
+  return {
+    points,
+    matchedRange: { start: matchedStart, end: matchedStart + matched.length },
+    totalDistanceKm: approachDistanceKm + loop.distanceKm + trackLengthKm(network, backArcs),
+    matchedDistanceKm: loop.distanceKm,
+    matchedElevationGainM: loop.elevationGainM,
     approachDistanceKm,
-    oneWayTargetKm,
-    elevationGrid,
-    targetGradeAt,
-    targetDistanceKm,
-    attempts,
-  } = params;
-  const elevationAt = (p: LatLon) => elevationGrid.elevationAt(p);
-  const fallback = () =>
-    generateBearingCandidates({ graph, startNodeId, start, approachDistanceKm, oneWayTargetKm, bearingSteps: attempts });
+    match: scoreMatch(loop.errors),
+  };
+}
 
-  const hilliness = graph.computeHilliness(elevationAt);
+function trackLengthKm(network: RoadNetwork, arcs: Arc[]): number {
+  return arcs.reduce((sum, arc) => sum + network.lengthKm(arc), 0);
+}
 
-  // Only consider genuinely hilly, reachable nodes as tour candidates — keeps the pool small and relevant.
-  const HILLY_GRADE_THRESHOLD_PERCENT = 2;
-  const MAX_REACH_KM = oneWayTargetKm * 1.4;
-  const pool: HillWaypoint[] = [];
-  for (const [id, score] of hilliness) {
-    if (score < HILLY_GRADE_THRESHOLD_PERCENT) continue;
-    const point = graph.getNode(id);
-    if (!point) continue;
-    const distFromStart = haversineKm(start, point);
-    if (distFromStart < 0.5 || distFromStart > MAX_REACH_KM) continue;
-    pool.push({ id, point, hilliness: score });
-  }
-  pool.sort((a, b) => b.hilliness - a.hilliness);
-
-  if (pool.length === 0) return fallback();
-
-  const rawCandidates: RawCandidate[] = [];
-  const usedSeeds: HillWaypoint[] = [];
-
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    // Spread attempts across different starting hills, skipping ones too close to an already-used seed.
-    const seed = pool.find(
-      (candidate) =>
-        !usedSeeds.includes(candidate) &&
-        usedSeeds.every((used) => haversineKm(candidate.point, used.point) >= oneWayTargetKm * 0.2)
-    );
-    if (!seed) break;
-    usedSeeds.push(seed);
-
-    const bearingDeg = initialBearingDeg(start, seed.point);
-
-    const ringAnchor = approachDistanceKm > 0 ? destinationPoint(start, approachDistanceKm, bearingDeg) : start;
-    let ringNodeId = startNodeId;
-    let approachPoints: LatLon[] = [];
-    let approachActualKm = 0;
-
-    if (approachDistanceKm > 0) {
-      const candidateRingNodeId = graph.findClosestNode(ringAnchor);
-      if (!candidateRingNodeId || candidateRingNodeId === startNodeId) continue;
-      const approachPath = graph.findPath(startNodeId, candidateRingNodeId);
-      if (!approachPath) continue;
-      ringNodeId = candidateRingNodeId;
-      approachPoints = approachPath.points;
-      approachActualKm = approachPath.distanceKm;
-    }
-
-    const ringPoint = graph.getNode(ringNodeId);
-    if (!ringPoint) continue;
-
-    // Build the tour leg by leg against *actual road distance*, adding hills until the
-    // ride is long enough that heading home lands near the target. Selecting waypoints
-    // up front on straight-line distance (as a fixed-size set) systematically produced
-    // routes well short of target, since road distance and cluster spread don't match.
-    const legPointSets: LatLon[][] = [];
-    let cumulativeKm = 0;
-    let usedSegIds = new Set<string>();
-    let currentNodeId = ringNodeId;
-    let currentPoint: LatLon = ringPoint;
-    const visited = new Set<string>();
-    let tourFailed = false;
-
-    const routeLeg = (fromId: string, toId: string): PathResult | null =>
-      graph.findGradeMatchedPath(fromId, toId, {
-        elevationAt,
-        targetGradeAt,
-        startCumulativeKm: cumulativeKm,
-        penalizeSegIds: usedSegIds,
-      }) ?? graph.findPath(fromId, toId, usedSegIds);
-
-    for (let leg = 0; leg < MAX_TOUR_LEGS; leg++) {
-      const remainingKm = targetDistanceKm - cumulativeKm;
-      // Road distance home is at least the straight line; pad so we don't overshoot badly.
-      if (remainingKm <= haversineKm(currentPoint, ringPoint) * ROAD_WINDING_FACTOR) break;
-
-      const next = pickNextHill({
-        pool,
-        from: currentPoint,
-        ringPoint,
-        visited,
-        remainingKm,
-        preferred: leg === 0 ? seed : undefined,
-      });
-      if (!next) break;
-
-      const legPath = routeLeg(currentNodeId, next.id);
-      if (!legPath) {
-        visited.add(next.id);
-        continue;
-      }
-
-      legPointSets.push(legPath.points);
-      cumulativeKm += legPath.distanceKm;
-      usedSegIds = new Set([...usedSegIds, ...legPath.segIds]);
-      currentNodeId = next.id;
-      currentPoint = next.point;
-      visited.add(next.id);
-    }
-
-    if (currentNodeId !== ringNodeId) {
-      const homeLeg = routeLeg(currentNodeId, ringNodeId);
-      if (!homeLeg) {
-        tourFailed = true;
-      } else {
-        legPointSets.push(homeLeg.points);
-        cumulativeKm += homeLeg.distanceKm;
-      }
-    }
-
-    if (tourFailed || legPointSets.length === 0) continue;
-
-    const matchedPoints = legPointSets.reduce(
-      (acc, points) => (acc.length === 0 ? points : acc.concat(points.slice(1))),
-      [] as LatLon[]
-    );
-
-    const returnPoints = approachPoints.length > 0 ? approachPoints.slice().reverse().slice(1) : [];
-    const fullPoints =
-      approachPoints.length > 0
-        ? approachPoints.concat(matchedPoints.slice(1), returnPoints)
-        : matchedPoints;
-
-    rawCandidates.push({
-      fullPoints,
-      approachPointCount: approachPoints.length,
-      matchedPointCount: matchedPoints.length,
-      approachDistanceKm: approachActualKm,
-      matchedDistanceKm: cumulativeKm,
-      bearingDeg,
-    });
-  }
-
-  return rawCandidates.length > 0 ? rawCandidates : fallback();
+function sharedRoad(network: RoadNetwork, a: Loop, b: Loop): number {
+  const edgesOfB = new Set(b.arcs.map(edgeOf));
+  return trackLengthKm(network, a.arcs.filter((arc) => edgesOfB.has(edgeOf(arc)))) / a.distanceKm;
 }
 
 /**
- * Next hill to ride to: the hilliest one that's a sensible step away and still leaves
- * enough remaining budget to get back to the finish. Weighs hilliness against the
- * detour it costs, so the tour keeps collecting real climbs instead of either wandering
- * off beyond return range or hugging whatever hill happens to be nearest.
+ * Finds a loop that rides like the race by simulated annealing: start from a rough circle
+ * of waypoints, then repeatedly nudge, add or drop one, re-route the affected stretch on
+ * real roads, and keep changes that bring the whole ride closer to the race. Occasionally
+ * keeping a worse one early on is what gets it out of dead ends.
  */
-function pickNextHill(params: {
-  pool: HillWaypoint[];
-  from: LatLon;
-  ringPoint: LatLon;
-  visited: Set<string>;
-  remainingKm: number;
-  preferred?: HillWaypoint;
-}): HillWaypoint | null {
-  const { pool, from, ringPoint, visited, remainingKm, preferred } = params;
+class LoopSearch {
+  private waypoints: number[] = [];
+  private legs: Arc[][] = [];
+  private readonly usedEdges: Uint8Array;
+  private readonly radiusKm: number;
 
-  if (preferred && !visited.has(preferred.id)) return preferred;
+  constructor(
+    private readonly network: RoadNetwork,
+    private readonly race: RideSignature,
+    private readonly anchor: number,
+    private readonly random: () => number
+  ) {
+    this.usedEdges = new Uint8Array(network.edgeCount);
+    this.radiusKm = race.distanceKm / (2 * Math.PI * ROAD_WINDING_FACTOR);
+  }
 
-  let best: HillWaypoint | null = null;
-  let bestValue = -Infinity;
+  async run(bearing: number, budgetMs: number, onProgress: (fraction: number) => void): Promise<Loop | null> {
+    this.startFromCircle(bearing);
+    let current = this.evaluate(this.legs);
+    let best = current;
+    const startedAt = Date.now();
 
-  for (const candidate of pool) {
-    if (visited.has(candidate.id)) continue;
+    for (let round = 0; round < ROUNDS_PER_DIRECTION; round++) {
+      const fraction = Math.max(round / ROUNDS_PER_DIRECTION, (Date.now() - startedAt) / budgetMs);
+      if (fraction >= 1) break;
+      if (round % 25 === 0) {
+        onProgress(fraction);
+        // Lets progress reach the client, and a cancellation reach us.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
 
-    const stepKm = haversineKm(from, candidate.point);
-    if (stepKm < 0.3) continue;
+      const proposal = this.propose(fraction);
+      const next = this.evaluate(proposal.legs);
+      const temperature = START_TEMPERATURE * (END_TEMPERATURE / START_TEMPERATURE) ** fraction;
+      const accepted =
+        next && (!current || this.random() < Math.exp((current.energy - next.energy) / temperature));
+      if (!accepted) continue;
 
-    // Must still be able to get home afterwards within what's left of the target.
-    const homeKm = haversineKm(candidate.point, ringPoint);
-    if ((stepKm + homeKm) * ROAD_WINDING_FACTOR > remainingKm) continue;
+      this.waypoints = proposal.waypoints;
+      this.legs = proposal.legs;
+      current = next;
+      if (!best || next.energy < best.energy) best = next;
+    }
+    return best;
+  }
 
-    const value = candidate.hilliness / (1 + stepKm);
-    if (value > bestValue) {
-      bestValue = value;
-      best = candidate;
+  private startFromCircle(bearing: number): void {
+    const anchorPosition = this.network.nodePosition(this.anchor);
+    const center = destinationPoint(anchorPosition, this.radiusKm, bearing);
+    this.waypoints = Array.from({ length: INITIAL_WAYPOINTS }, (_, i) => {
+      const angle = bearing + 180 + (360 / (INITIAL_WAYPOINTS + 1)) * (i + 1);
+      return this.network.nearestNode(destinationPoint(center, this.radiusKm, angle));
+    });
+    this.legs = [];
+    for (let leg = 0; leg <= this.waypoints.length; leg++) {
+      this.legs.push(this.route(this.stops(this.waypoints), leg, this.legs));
     }
   }
 
-  return best;
-}
-
-function initialBearingDeg(from: LatLon, to: LatLon): number {
-  const φ1 = (from.lat * Math.PI) / 180;
-  const φ2 = (to.lat * Math.PI) / 180;
-  const Δλ = ((to.lon - from.lon) * Math.PI) / 180;
-  const y = Math.sin(Δλ) * Math.cos(φ2);
-  const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
-  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
-}
-
-/** Relative distance miss, weighted so falling short of the target hurts far more than running long. */
-export function relativeDistanceError(actualKm: number, targetKm: number): number {
-  if (targetKm <= 0) return 0;
-  const ratio = (actualKm - targetKm) / targetKm;
-  return ratio < 0 ? -ratio * DISTANCE_UNDERSHOOT_PENALTY : ratio;
-}
-
-function bearingDiffDeg(a: number, b: number): number {
-  const diff = Math.abs(a - b) % 360;
-  return diff > 180 ? 360 - diff : diff;
-}
-
-// Candidates heading in very different directions are meaningfully different
-// routes even when their stats happen to land close together, since scoring
-// biases every candidate toward the same target distance/elevation. Only
-// collapse candidates that are both stat-similar AND geometrically similar
-// (near the same bearing), so the UI isn't left with a single route option.
-function dedupeSimilar(candidates: RouteCandidate[]): RouteCandidate[] {
-  const result: RouteCandidate[] = [];
-  for (const candidate of candidates) {
-    const isDuplicate = result.some(
-      (existing) =>
-        Math.abs(existing.matchedStats.distanceKm - candidate.matchedStats.distanceKm) < 0.05 &&
-        Math.abs(existing.matchedStats.elevationGainM - candidate.matchedStats.elevationGainM) < 5 &&
-        bearingDiffDeg(existing.bearingDeg, candidate.bearingDeg) < 20
-    );
-    if (!isDuplicate) result.push(candidate);
+  private stops(waypoints: number[]): number[] {
+    return [this.anchor, ...waypoints, this.anchor];
   }
-  return result;
+
+  private route(stops: number[], leg: number, otherLegs: Arc[][]): Arc[] {
+    const mark = (value: 0 | 1) => otherLegs.forEach((arcs) => arcs.forEach((a) => (this.usedEdges[edgeOf(a)] = value)));
+    mark(1);
+    const path = this.network.findPath(stops[leg], stops[leg + 1], this.usedEdges);
+    mark(0);
+    return path;
+  }
+
+  private propose(fraction: number): { waypoints: number[]; legs: Arc[][] } {
+    const waypoints = this.waypoints.slice();
+    const legs = this.legs.slice();
+    const reroute = (first: number, count: number) => {
+      const stops = this.stops(waypoints);
+      for (let leg = first; leg < first + count; leg++) {
+        legs[leg] = [];
+        legs[leg] = this.route(stops, leg, legs);
+      }
+    };
+
+    const choice = this.random();
+    if (choice < 0.1 && waypoints.length < MAX_WAYPOINTS) {
+      const leg = Math.floor(this.random() * legs.length);
+      const stops = this.stops(waypoints);
+      waypoints.splice(leg, 0, this.nearby(this.random() < 0.5 ? stops[leg] : stops[leg + 1], fraction));
+      legs.splice(leg, 1, [], []);
+      reroute(leg, 2);
+    } else if (choice < 0.2 && waypoints.length > 2) {
+      const dropped = Math.floor(this.random() * waypoints.length);
+      waypoints.splice(dropped, 1);
+      legs.splice(dropped, 2, []);
+      reroute(dropped, 1);
+    } else if (choice < 0.23) {
+      waypoints.reverse();
+      legs.fill([]);
+      reroute(0, legs.length);
+    } else {
+      const moved = Math.floor(this.random() * waypoints.length);
+      waypoints[moved] = this.nearby(waypoints[moved], fraction);
+      reroute(moved, 2);
+    }
+    return { waypoints, legs };
+  }
+
+  /**
+   * A random junction near `node`, closer by as the search settles down. Sometimes aims for
+   * a local summit or valley floor, since hilly races need waypoints at the ends of climbs.
+   */
+  private nearby(node: number, fraction: number): number {
+    const center = this.network.nodePosition(node);
+    const spreadKm = this.radiusKm * (0.8 * (1 - fraction) + 0.08);
+    const pick = () =>
+      this.network.nearestNode(destinationPoint(center, spreadKm * Math.sqrt(this.random()), this.random() * 360));
+    if (this.random() > SUMMIT_OR_VALLEY_CHANCE) return pick();
+
+    const direction = this.random() < 0.5 ? 1 : -1;
+    const options = Array.from({ length: SUMMIT_OR_VALLEY_SAMPLES }, pick);
+    return options.reduce((best, option) =>
+      (this.network.elevationAtNode(option) - this.network.elevationAtNode(best)) * direction > 0 ? option : best
+    );
+  }
+
+  private evaluate(legs: Arc[][]): Loop | null {
+    const arcs = this.joinLegs(legs);
+    if (arcs.length === 0) return null;
+
+    const cumulativeKm: number[] = [];
+    const elevations: number[] = [];
+    const ridden = new Set<number>();
+    let distanceKm = 0;
+    let repeatedKm = 0;
+    let costKm = 0;
+    for (const arc of arcs) {
+      const edge = edgeOf(arc);
+      const lengthKm = this.network.lengthKm(arc);
+      const { points, cumulativeKm: edgeKm } = this.network.edgeTrack(edge);
+      const last = points.length - 1;
+      for (let i = cumulativeKm.length === 0 ? 0 : 1; i <= last; i++) {
+        const j = arc & 1 ? last - i : i;
+        cumulativeKm.push(distanceKm + (arc & 1 ? lengthKm - edgeKm[j] : edgeKm[j]));
+        elevations.push(points[j].ele);
+      }
+      distanceKm += lengthKm;
+      costKm += lengthKm * this.network.costFactor(arc);
+      if (ridden.has(edge)) repeatedKm += lengthKm;
+      ridden.add(edge);
+    }
+
+    const turns = arcs.filter((arc, i) => i > 0 && this.network.isTurn(arcs[i - 1], arc)).length;
+
+    const measure = measureProfile(cumulativeKm, elevations);
+    const errors = compareRides(this.race, signatureOf(measure));
+    const energy =
+      (errors.distance < 0 ? -errors.distance * ERROR_WEIGHTS.tooShort : errors.distance * ERROR_WEIGHTS.tooLong) +
+      errors.climbing * ERROR_WEIGHTS.climbing +
+      errors.steepness * ERROR_WEIGHTS.steepness +
+      errors.shape * ERROR_WEIGHTS.shape +
+      (repeatedKm / distanceKm) * ERROR_WEIGHTS.repeatedRoad +
+      (costKm / distanceKm - 1) * ERROR_WEIGHTS.roadCost +
+      (turns / distanceKm) * ERROR_WEIGHTS.turnsPerKm;
+
+    return { arcs, distanceKm, elevationGainM: measure.elevationGainM, errors, energy };
+  }
+
+  /** Strings legs together, cutting the pointless there-and-back stubs left where a waypoint sits just off the route. */
+  private joinLegs(legs: Arc[][]): Arc[] {
+    const joined: Arc[] = [];
+    for (const leg of legs) {
+      let mirrored = 0;
+      let mirroredKm = 0;
+      while (
+        mirrored < leg.length &&
+        mirrored < joined.length &&
+        leg[mirrored] === reverseOf(joined[joined.length - 1 - mirrored])
+      ) {
+        mirroredKm += this.network.lengthKm(leg[mirrored]);
+        mirrored++;
+      }
+      if (mirroredKm >= MIN_OUT_AND_BACK_KM) mirrored = 0;
+      joined.length -= mirrored;
+      for (let i = mirrored; i < leg.length; i++) joined.push(leg[i]);
+    }
+    return joined;
+  }
+}
+
+/** Small deterministic generator (mulberry32), so a given seed always searches the same way. */
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }

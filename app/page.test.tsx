@@ -1,77 +1,183 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+jest.mock('@/lib/generateClient');
+jest.mock('next/dynamic', () => () => function MapStub({ onStartChange }: { onStartChange?: (lat: number, lon: number) => void }) {
+  return <button onClick={() => onStartChange?.(40, -105)}>map</button>;
+});
+
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import Home from './page';
+import { requestRoutes } from '@/lib/generateClient';
+import { parseGpx } from '@/lib/gpx';
+import type { RouteCandidate } from '@/lib/routeGenerator';
 import { SAMPLE_GPX } from '@/lib/testFixtures';
 
-function mockMatchMedia(matches: boolean) {
-  window.matchMedia = jest.fn().mockImplementation((query: string) => ({
-    matches,
-    media: query,
-    addListener: jest.fn(),
-    removeListener: jest.fn(),
-    addEventListener: jest.fn(),
-    removeEventListener: jest.fn(),
-    dispatchEvent: jest.fn(),
-  }));
+const mockRequestRoutes = requestRoutes as jest.MockedFunction<typeof requestRoutes>;
+
+const points = parseGpx(SAMPLE_GPX);
+const route = (overrides: Partial<RouteCandidate> = {}): RouteCandidate => ({
+  points,
+  matchedRange: { start: 0, end: points.length },
+  totalDistanceKm: 3.8,
+  matchedDistanceKm: 3.8,
+  matchedElevationGainM: 260,
+  approachDistanceKm: 0,
+  match: { overall: 91, distance: 95, climbing: 96, steepness: 90, shape: 60 },
+  ...overrides,
+});
+
+const uploadRace = (contents = SAMPLE_GPX, name = 'sample_race.gpx') =>
+  fireEvent.change(screen.getByLabelText('Race GPX file'), { target: { files: [new File([contents], name)] } });
+
+async function findRoutes(routes: RouteCandidate[]) {
+  mockRequestRoutes.mockResolvedValue(routes);
+  render(<Home />);
+  uploadRace();
+  await screen.findByText('sample race');
+  fireEvent.click(screen.getByText('map'));
+  fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+  await screen.findByText(/like sample race/);
 }
 
-async function uploadSampleGpx() {
-  const file = new File([SAMPLE_GPX], 'sample-race.gpx', { type: 'application/gpx+xml' });
-  const input = screen.getByLabelText(/upload race gpx/i) as HTMLInputElement;
-  await waitFor(() => fireEvent.change(input, { target: { files: [file] } }));
-}
-
-describe('Home page (GPX upload -> parsing -> stats/unit/theme integration)', () => {
+describe('planning a ride', () => {
   beforeEach(() => {
-    window.localStorage.clear();
-    mockMatchMedia(false);
+    localStorage.clear();
+    sessionStorage.clear();
+    window.matchMedia = jest.fn().mockReturnValue({ matches: false });
+    global.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
     document.documentElement.classList.remove('dark');
-    Object.defineProperty(window.navigator, 'language', {
-      value: 'de-DE',
-      configurable: true,
+    Object.defineProperty(navigator, 'language', { value: 'de-DE', configurable: true });
+  });
+
+  it('says what is still needed before routes can be found', async () => {
+    render(<Home />);
+    const find = screen.getByRole('button', { name: 'Find matching routes' });
+    expect(find).toBeDisabled();
+    expect(screen.getByText('Add your race to get started.')).toBeInTheDocument();
+
+    uploadRace();
+    expect(await screen.findByText('Choose where you want to start.')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('map'));
+    expect(find).toBeEnabled();
+  });
+
+  it('accepts a dropped GPX file', async () => {
+    render(<Home />);
+    fireEvent.drop(screen.getByText(/drop your race/i), {
+      dataTransfer: { files: [new File([SAMPLE_GPX], 'dropped.gpx')] },
     });
+    expect(await screen.findByText('dropped')).toBeInTheDocument();
   });
 
-  it('parses an uploaded GPX and displays distance/elevation/climb stats in metric by default', async () => {
+  it('explains an unreadable file', async () => {
     render(<Home />);
-    await uploadSampleGpx();
-
-    expect(await screen.findByText('3.6 km')).toBeInTheDocument();
-    expect(screen.getByText('157 m')).toBeInTheDocument();
-    expect(screen.getByText('sample-race.gpx')).toBeInTheDocument();
+    uploadRace('not gpx', 'bad.gpx');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid GPX file');
   });
 
-  it('shows an error message for an invalid GPX file', async () => {
-    render(<Home />);
-    const file = new File(['not gpx'], 'bad.gpx', { type: 'application/gpx+xml' });
-    const input = screen.getByLabelText(/upload race gpx/i) as HTMLInputElement;
-    await waitFor(() => fireEvent.change(input, { target: { files: [file] } }));
+  it('shows the matches and lets you switch between them', async () => {
+    await findRoutes([
+      route(),
+      route({ matchedDistanceKm: 4.1, approachDistanceKm: 1, totalDistanceKm: 6.1, match: { ...route().match, overall: 84 } }),
+    ]);
 
-    expect(await screen.findByText(/Invalid GPX file/i)).toBeInTheDocument();
+    expect(screen.getByText('91%')).toBeInTheDocument();
+    expect(screen.getByText('6.1 km total with the ride out and back')).toBeInTheDocument();
+    const second = screen.getByRole('button', { name: /4.1 km/ });
+    fireEvent.click(second);
+    expect(second).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('switches displayed stats to imperial when the mi toggle is clicked', async () => {
-    render(<Home />);
-    await uploadSampleGpx();
-    await screen.findByText('3.6 km');
+  it('downloads the selected route as GPX', async () => {
+    URL.createObjectURL = jest.fn().mockReturnValue('blob:route');
+    URL.revokeObjectURL = jest.fn();
+    const click = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    await findRoutes([route()]);
 
+    fireEvent.click(screen.getByRole('button', { name: 'Download GPX' }));
+
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe('sample race match.gpx');
+  });
+
+  it('asks for different routes with a new seed', async () => {
+    await findRoutes([route()]);
+    fireEvent.click(screen.getByRole('button', { name: 'Find different routes' }));
+    await waitFor(() => expect(mockRequestRoutes).toHaveBeenCalledTimes(2));
+    const [first, second] = mockRequestRoutes.mock.calls.map(([request]) => request.seed);
+    expect(second).not.toBe(first);
+    await screen.findByRole('button', { name: 'Find different routes' });
+  });
+
+  it('says so when the area cannot supply enough climbing', async () => {
+    await findRoutes([route({ matchedElevationGainM: 100, match: { ...route().match, climbing: 40 } })]);
+    expect(screen.getByText(/flatter than your race/)).toBeInTheDocument();
+  });
+
+  it('shows why finding routes failed', async () => {
+    mockRequestRoutes.mockRejectedValue(new Error('No rideable roads found'));
+    render(<Home />);
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('No rideable roads found');
+  });
+
+  it('can be cancelled without showing an error', async () => {
+    mockRequestRoutes.mockImplementation(
+      (_, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
+    );
+    render(<Home />);
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('button', { name: 'Find matching routes' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('remembers the start point and road type for next time', async () => {
+    const { unmount } = render(<Home />);
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Gravel' }));
+    unmount();
+
+    render(<Home />);
+    expect(screen.getByRole('button', { name: 'Gravel' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/drag the pin/)).toBeInTheDocument();
+  });
+
+  it('brings results back after leaving to connect RideWithGPS', async () => {
+    mockRequestRoutes.mockResolvedValue([route()]);
+    const { unmount } = render(<Home />);
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send to RideWithGPS' }));
+    expect(screen.getByRole('button', { name: 'Connect to RideWithGPS' })).toBeInTheDocument();
+    unmount();
+
+    render(<Home />);
+    expect(await screen.findByText(/like sample race/)).toBeInTheDocument();
+  });
+
+  it('switches and remembers units', async () => {
+    render(<Home />);
+    uploadRace();
+    expect(await screen.findByText(/3\.6 km/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'mi' }));
-
-    expect(await screen.findByText('2.2 mi')).toBeInTheDocument();
-    expect(screen.getByText('516 ft')).toBeInTheDocument();
-    expect(window.localStorage.getItem('course-matcher:unitSystem')).toBe('imperial');
+    expect(screen.getByText(/2\.2 mi/)).toBeInTheDocument();
+    expect(localStorage.getItem('course-matcher:unitSystem')).toBe('imperial');
   });
 
-  it('toggles dark mode on the document root and persists the choice', async () => {
+  it('switches and remembers the theme', () => {
     render(<Home />);
-
-    const toggle = await screen.findByRole('button', { name: /switch to dark theme/i });
-    fireEvent.click(toggle);
-
-    expect(document.documentElement.classList.contains('dark')).toBe(true);
-    expect(window.localStorage.getItem('course-matcher:theme')).toBe('dark');
-
-    fireEvent.click(screen.getByRole('button', { name: /switch to light theme/i }));
-    expect(document.documentElement.classList.contains('dark')).toBe(false);
-    expect(window.localStorage.getItem('course-matcher:theme')).toBe('light');
+    fireEvent.click(screen.getByRole('button', { name: /switch to dark theme/i }));
+    expect(document.documentElement).toHaveClass('dark');
+    expect(localStorage.getItem('course-matcher:theme')).toBe('dark');
   });
 });

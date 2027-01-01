@@ -1,3 +1,5 @@
+import { haversineKm } from './geo';
+
 export interface TrackPoint {
   lat: number;
   lon: number;
@@ -19,11 +21,9 @@ export interface ClimbSegment {
 }
 
 export interface RouteStats {
-  points: TrackPoint[];
   profile: ProfilePoint[];
   distanceKm: number;
   elevationGainM: number;
-  elevationLossM: number;
   climbSegments: ClimbSegment[];
 }
 
@@ -64,12 +64,17 @@ export function parseGpx(xml: string): TrackPoint[] {
     throw new Error('Invalid GPX file');
   }
 
-  const trkpts = Array.from(doc.querySelectorAll('trkpt, rtept'));
-  if (trkpts.length === 0) {
+  // Some exports carry both a route and a track of the same course; using both doubles the distance.
+  const trackPoints = Array.from(doc.querySelectorAll('trkpt'));
+  const nodes = trackPoints.length > 0 ? trackPoints : Array.from(doc.querySelectorAll('rtept'));
+  if (nodes.length === 0) {
     throw new Error('No track points found in GPX file');
   }
+  if (!nodes.some((node) => node.querySelector('ele'))) {
+    throw new Error('This GPX file has no elevation data, so there are no climbs to match. Try exporting it as a GPX track.');
+  }
 
-  return trkpts.map((node) => {
+  return nodes.map((node) => {
     const lat = parseFloat(node.getAttribute('lat') ?? '');
     const lon = parseFloat(node.getAttribute('lon') ?? '');
     const eleNode = node.querySelector('ele');
@@ -78,76 +83,102 @@ export function parseGpx(xml: string): TrackPoint[] {
   });
 }
 
-function haversineKm(a: TrackPoint, b: TrackPoint): number {
-  const R = 6371;
-  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
-  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
-  const lat1 = (a.lat * Math.PI) / 180;
-  const lat2 = (b.lat * Math.PI) / 180;
-  const h =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
+const PROFILE_STEP_KM = 0.05;
+// Averages over 350 m, which brings gains from race files and terrain data within ~5% of each other.
+const SMOOTHING_HALF_WINDOW = 3;
+
+export interface ProfileMeasure {
+  distanceKm: number;
+  elevationGainM: number;
+  /** Smoothed elevations, evenly spaced from start to finish. */
+  elevations: Float64Array;
+  stepKm: number;
 }
 
-/** Moving-average smoothing to reduce GPS/barometric elevation noise. */
-function smoothElevations(points: TrackPoint[], windowSize = 5): number[] {
-  const half = Math.floor(windowSize / 2);
-  return points.map((_, i) => {
-    const start = Math.max(0, i - half);
-    const end = Math.min(points.length, i + half + 1);
-    const window = points.slice(start, end);
-    return window.reduce((sum, p) => sum + p.ele, 0) / window.length;
+/**
+ * Measures a track independently of how densely it was recorded, so a GPX file with a
+ * point every meter and a route with one every 50 m are directly comparable.
+ */
+export function measureProfile(cumulativeKm: number[], elevations: number[]): ProfileMeasure {
+  const distanceKm = cumulativeKm.at(-1) ?? 0;
+  const intervals = Math.max(1, Math.round(distanceKm / PROFILE_STEP_KM));
+  const stepKm = distanceKm / intervals;
+
+  const even = new Float64Array(intervals + 1);
+  let j = 0;
+  for (let i = 0; i <= intervals; i++) {
+    const d = i * stepKm;
+    while (j < cumulativeKm.length - 2 && cumulativeKm[j + 1] < d) j++;
+    const span = (cumulativeKm[j + 1] ?? 0) - cumulativeKm[j];
+    const t = span > 0 ? Math.min(1, (d - cumulativeKm[j]) / span) : 0;
+    even[i] = elevations[j] + ((elevations[j + 1] ?? elevations[j]) - elevations[j]) * t;
+  }
+
+  const smoothed = smoothElevations(even);
+  return { distanceKm, elevationGainM: totalGainM(smoothed), elevations: smoothed, stepKm };
+}
+
+export function totalGainM(elevations: Float64Array): number {
+  let gainM = 0;
+  for (let i = 1; i < elevations.length; i++) gainM += Math.max(0, elevations[i] - elevations[i - 1]);
+  return gainM;
+}
+
+/** Moving average whose window shrinks toward the ends, so start and finish elevations are preserved. */
+function smoothElevations(values: Float64Array): Float64Array {
+  const runningSum = new Float64Array(values.length + 1);
+  for (let i = 0; i < values.length; i++) runningSum[i + 1] = runningSum[i] + values[i];
+  return values.map((_, i) => {
+    const half = Math.min(SMOOTHING_HALF_WINDOW, i, values.length - 1 - i);
+    return (runningSum[i + half + 1] - runningSum[i - half]) / (2 * half + 1);
   });
 }
 
+const MIN_CLIMB_GAIN_M = 15;
 const MIN_CLIMB_GRADE_PERCENT = 2;
-const MIN_CLIMB_LENGTH_KM = 0.1;
+const CLIMB_GRADE_WINDOW_KM = 0.5;
+// Breaks shorter than this (a dip or a flat spot) don't split one climb into two.
+const MAX_CLIMB_BREAK_KM = 0.5;
+const MAX_CLIMB_DIP_M = 10;
 
+/** Sustained climbs: stretches averaging a real uphill grade, bridging brief dips and flats. */
 export function segmentClimbs(profile: ProfilePoint[]): ClimbSegment[] {
-  const segments: ClimbSegment[] = [];
-  let segmentStartIdx: number | null = null;
-
-  for (let i = 1; i < profile.length; i++) {
-    const prev = profile[i - 1];
-    const curr = profile[i];
-    const runKm = curr.distanceKm - prev.distanceKm;
-    const grade = runKm > 0 ? ((curr.elevationM - prev.elevationM) / (runKm * 1000)) * 100 : 0;
-    const isClimbing = grade >= MIN_CLIMB_GRADE_PERCENT;
-
-    if (isClimbing && segmentStartIdx === null) {
-      segmentStartIdx = i - 1;
-    } else if (!isClimbing && segmentStartIdx !== null) {
-      pushSegmentIfSignificant(segments, profile, segmentStartIdx, i - 1);
-      segmentStartIdx = null;
+  const runs: { start: number; end: number }[] = [];
+  let ahead = 0;
+  for (let i = 0; i < profile.length - 1; i++) {
+    while (ahead < profile.length - 1 && profile[ahead].distanceKm - profile[i].distanceKm < CLIMB_GRADE_WINDOW_KM) {
+      ahead++;
     }
+    if (gradePercentBetween(profile[i], profile[ahead]) < MIN_CLIMB_GRADE_PERCENT) continue;
+
+    let summit = i;
+    for (let j = i + 1; j <= ahead; j++) {
+      if (profile[j].elevationM > profile[summit].elevationM) summit = j;
+    }
+
+    const current = runs.at(-1);
+    const continuesCurrent =
+      current !== undefined &&
+      (i <= current.end ||
+        (profile[i].distanceKm - profile[current.end].distanceKm <= MAX_CLIMB_BREAK_KM &&
+          profile[current.end].elevationM - profile[i].elevationM <= MAX_CLIMB_DIP_M));
+    if (!continuesCurrent) runs.push({ start: i, end: summit });
+    else if (profile[summit].elevationM > profile[current.end].elevationM) current.end = summit;
   }
 
-  if (segmentStartIdx !== null) {
-    pushSegmentIfSignificant(segments, profile, segmentStartIdx, profile.length - 1);
-  }
-
-  return segments;
+  return runs
+    .map(({ start, end }) => ({
+      startDistanceKm: profile[start].distanceKm,
+      lengthKm: profile[end].distanceKm - profile[start].distanceKm,
+      elevationGainM: profile[end].elevationM - profile[start].elevationM,
+      gradePercent: gradePercentBetween(profile[start], profile[end]),
+    }))
+    .filter((climb) => climb.elevationGainM >= MIN_CLIMB_GAIN_M);
 }
 
-function pushSegmentIfSignificant(
-  segments: ClimbSegment[],
-  profile: ProfilePoint[],
-  startIdx: number,
-  endIdx: number
-) {
-  const start = profile[startIdx];
-  const end = profile[endIdx];
-  const lengthKm = end.distanceKm - start.distanceKm;
-  if (lengthKm < MIN_CLIMB_LENGTH_KM) return;
-
-  const elevationGainM = end.elevationM - start.elevationM;
-  segments.push({
-    startDistanceKm: start.distanceKm,
-    lengthKm,
-    elevationGainM,
-    gradePercent: (elevationGainM / (lengthKm * 1000)) * 100,
-  });
+function gradePercentBetween(a: ProfilePoint, b: ProfilePoint): number {
+  const runKm = b.distanceKm - a.distanceKm;
+  return runKm > 0 ? (b.elevationM - a.elevationM) / (runKm * 10) : 0;
 }
 
 /**
@@ -180,115 +211,20 @@ export function resampleProfile(profile: ProfilePoint[], binDistancesKm: number[
   });
 }
 
-/**
- * Builds a lookup from cumulative distance to a profile's local grade (%) at
- * that point, via a small forward window. Used both to bias route search
- * toward matching a target's climbs rather than just its distance/total gain,
- * and to score how well a finished candidate's climbs line up with it.
- */
-export function buildTargetGradeFn(profile: ProfilePoint[], windowKm = 0.1): (distanceKm: number) => number {
-  if (profile.length < 2) return () => 0;
-  const total = profile[profile.length - 1].distanceKm;
-
-  return (distanceKm: number) => {
-    const d = Math.min(Math.max(distanceKm, 0), total);
-    const [a] = resampleProfile(profile, [d]);
-    const [b] = resampleProfile(profile, [Math.min(d + windowKm, total)]);
-    if (!a || !b || b.distanceKm <= a.distanceKm) return 0;
-    return ((b.elevationM - a.elevationM) / ((b.distanceKm - a.distanceKm) * 1000)) * 100;
-  };
-}
-
-/**
- * Average absolute difference (percentage points) between two profiles' local
- * grades at matching cumulative distances, over the distance they both cover.
- * Two routes can have near-identical total distance and elevation gain while
- * climbing at completely different points — this catches that, for scoring
- * which candidate actually tracks the target's climbs rather than just its totals.
- */
-export function profileShapeError(profile: ProfilePoint[], targetProfile: ProfilePoint[], binKm = 0.5): number {
-  if (profile.length < 2 || targetProfile.length < 2) return 0;
-  const total = Math.min(profile.at(-1)!.distanceKm, targetProfile.at(-1)!.distanceKm);
-  if (total <= 0) return 0;
-
-  const gradeAt = buildTargetGradeFn(profile, binKm);
-  const targetGradeAt = buildTargetGradeFn(targetProfile, binKm);
-
-  let sumAbsDiff = 0;
-  let count = 0;
-  for (let d = 0; d < total; d += binKm) {
-    sumAbsDiff += Math.abs(gradeAt(d) - targetGradeAt(d));
-    count++;
-  }
-  return count > 0 ? sumAbsDiff / count : 0;
-}
-
-/**
- * How well a candidate's individual climbs match the target's, by length and grade —
- * what actually makes a training route "feel like" the race. Each target climb is
- * greedily paired with its closest unused candidate climb; a target climb with no
- * counterpart costs a full miss. Returns roughly 0 (identical climbs) to ~1+ (nothing
- * matches), so it's directly comparable with the relative distance/elevation errors.
- *
- * Deliberately ignores where along the route each climb falls: riding the same climbs
- * in a different order is still good training, whereas having no comparable climb at
- * all is not.
- */
-export function climbProfileError(profile: ProfilePoint[], targetProfile: ProfilePoint[]): number {
-  const targetClimbs = segmentClimbs(targetProfile);
-  if (targetClimbs.length === 0) return 0;
-
-  const available = segmentClimbs(profile).slice();
-  const FULL_MISS_COST = 1;
-  let totalCost = 0;
-
-  for (const target of targetClimbs) {
-    let bestIdx = -1;
-    let bestCost = FULL_MISS_COST;
-
-    for (let i = 0; i < available.length; i++) {
-      const lengthError = Math.abs(available[i].lengthKm - target.lengthKm) / target.lengthKm;
-      const gradeError =
-        target.gradePercent > 0
-          ? Math.abs(available[i].gradePercent - target.gradePercent) / target.gradePercent
-          : 0;
-      const cost = Math.min((lengthError + gradeError) / 2, FULL_MISS_COST);
-      if (cost < bestCost) {
-        bestCost = cost;
-        bestIdx = i;
-      }
-    }
-
-    totalCost += bestCost;
-    if (bestIdx >= 0) available.splice(bestIdx, 1);
-  }
-
-  return totalCost / targetClimbs.length;
-}
-
 export function computeRouteStats(points: TrackPoint[]): RouteStats {
-  const smoothed = smoothElevations(points);
-  const profile: ProfilePoint[] = [];
-  let distanceKm = 0;
-  let elevationGainM = 0;
-  let elevationLossM = 0;
+  const raw: ProfilePoint[] = [];
+  let travelledKm = 0;
+  points.forEach((p, i) => {
+    if (i > 0) travelledKm += haversineKm(points[i - 1], p);
+    raw.push({ distanceKm: travelledKm, elevationM: p.ele, lat: p.lat, lon: p.lon });
+  });
 
-  for (let i = 0; i < points.length; i++) {
-    if (i > 0) {
-      distanceKm += haversineKm(points[i - 1], points[i]);
-      const delta = smoothed[i] - smoothed[i - 1];
-      if (delta > 0) elevationGainM += delta;
-      else elevationLossM += Math.abs(delta);
-    }
-    profile.push({ distanceKm, elevationM: smoothed[i], lat: points[i].lat, lon: points[i].lon });
-  }
+  const { distanceKm, elevationGainM, elevations, stepKm } = measureProfile(
+    raw.map((p) => p.distanceKm),
+    raw.map((p) => p.elevationM)
+  );
+  const binsKm = Array.from(elevations, (_, i) => Math.min(i * stepKm, distanceKm));
+  const profile = resampleProfile(raw, binsKm).map((p, i) => ({ ...p!, elevationM: elevations[i] }));
 
-  return {
-    points,
-    profile,
-    distanceKm,
-    elevationGainM,
-    elevationLossM,
-    climbSegments: segmentClimbs(profile),
-  };
+  return { profile, distanceKm, elevationGainM, climbSegments: segmentClimbs(profile) };
 }

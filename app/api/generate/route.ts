@@ -1,80 +1,80 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { generateCandidateRoutes, type RouteCandidate, type ClientRouteCandidate } from '@/lib/routeGenerator';
-import type { ProfilePoint } from '@/lib/gpx';
+import { generateCandidateRoutes, type RouteCandidate } from '@/lib/routeGenerator';
+import type { GenerateEvent, GenerateRequest } from '@/lib/generateClient';
 
-// The full RouteCandidate carries fields the UI never reads (stats.points/profile,
-// matchedStats.points, matchedRange, bearingDeg, score) that duplicate the top-level
-// `points` array — sending them roughly doubled/tripled response size for no benefit.
-function toClientCandidate(candidate: RouteCandidate): ClientRouteCandidate {
-  return {
-    points: candidate.points,
-    stats: { distanceKm: candidate.stats.distanceKm },
-    matchedStats: {
-      distanceKm: candidate.matchedStats.distanceKm,
-      elevationGainM: candidate.matchedStats.elevationGainM,
-      profile: candidate.matchedStats.profile,
-    },
-    approachDistanceKm: candidate.approachDistanceKm,
-  };
-}
+const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
-interface GenerateRequestBody {
-  startLat: number;
-  startLon: number;
-  targetDistanceKm: number;
-  targetElevationGainM: number;
-  approachDistanceKm?: number;
-  targetProfile?: ProfilePoint[];
-}
-
-function isValidProfile(value: unknown): value is ProfilePoint[] {
+function isValidProfile(value: unknown): value is GenerateRequest['raceProfile'] {
   return (
     Array.isArray(value) &&
-    value.every(
-      (p) =>
-        typeof p === 'object' &&
-        p !== null &&
-        typeof (p as ProfilePoint).distanceKm === 'number' &&
-        typeof (p as ProfilePoint).elevationM === 'number' &&
-        typeof (p as ProfilePoint).lat === 'number' &&
-        typeof (p as ProfilePoint).lon === 'number'
-    )
+    value.length > 1 &&
+    value.every((p) => typeof p === 'object' && p !== null && isNumber(p.distanceKm) && isNumber(p.elevationM)) &&
+    value[value.length - 1].distanceKm > 0
   );
 }
 
-function isValidBody(body: unknown): body is GenerateRequestBody {
+function isValidBody(body: unknown): body is GenerateRequest {
   if (typeof body !== 'object' || body === null) return false;
   const b = body as Record<string, unknown>;
   return (
-    typeof b.startLat === 'number' &&
-    typeof b.startLon === 'number' &&
-    typeof b.targetDistanceKm === 'number' &&
-    b.targetDistanceKm > 0 &&
-    typeof b.targetElevationGainM === 'number' &&
-    b.targetElevationGainM >= 0 &&
-    (b.approachDistanceKm === undefined ||
-      (typeof b.approachDistanceKm === 'number' && b.approachDistanceKm >= 0)) &&
-    (b.targetProfile === undefined || isValidProfile(b.targetProfile))
+    isNumber(b.startLat) &&
+    isNumber(b.startLon) &&
+    (b.rideType === 'road' || b.rideType === 'gravel') &&
+    isNumber(b.approachDistanceKm) &&
+    b.approachDistanceKm >= 0 &&
+    isNumber(b.seed) &&
+    isValidProfile(b.raceProfile)
   );
 }
 
+// Full float precision triples the response size for sub-millimeter detail.
+function trimPrecision(candidate: RouteCandidate): RouteCandidate {
+  return {
+    ...candidate,
+    points: candidate.points.map((p) => ({
+      lat: Number(p.lat.toFixed(6)),
+      lon: Number(p.lon.toFixed(6)),
+      ele: Number(p.ele.toFixed(1)),
+    })),
+  };
+}
+
+/** Streams newline-delimited `GenerateEvent`s: progress updates, then a single result or error. */
 export async function POST(request: NextRequest) {
   const body = await request.json().catch(() => null);
   if (!isValidBody(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
-  try {
-    const candidates = await generateCandidateRoutes({
-      start: { lat: body.startLat, lon: body.startLon },
-      targetDistanceKm: body.targetDistanceKm,
-      targetElevationGainM: body.targetElevationGainM,
-      approachDistanceKm: body.approachDistanceKm,
-      targetProfile: body.targetProfile,
-    });
-    return NextResponse.json({ candidates: candidates.map(toClientCandidate) });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Route generation failed';
-    return NextResponse.json({ error: message }, { status: 502 });
-  }
+  const cancelled = new AbortController();
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (event: GenerateEvent) => {
+        if (!cancelled.signal.aborted) controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+      };
+      try {
+        const candidates = await generateCandidateRoutes({
+          start: { lat: body.startLat, lon: body.startLon },
+          raceProfile: body.raceProfile,
+          rideType: body.rideType,
+          approachDistanceKm: body.approachDistanceKm,
+          seed: body.seed,
+          signal: cancelled.signal,
+          onProgress: (progress) => send({ type: 'progress', ...progress }),
+        });
+        send({ type: 'result', candidates: candidates.map(trimPrecision) });
+      } catch (err) {
+        send({ type: 'error', message: err instanceof Error ? err.message : 'Route generation failed' });
+      }
+      if (!cancelled.signal.aborted) controller.close();
+    },
+    cancel() {
+      cancelled.abort();
+    },
+  });
+
+  return new Response(stream, {
+    headers: { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' },
+  });
 }

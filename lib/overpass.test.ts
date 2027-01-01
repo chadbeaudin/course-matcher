@@ -17,10 +17,13 @@ function mockOk(elements: unknown[]) {
   (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ elements }) });
 }
 
+AbortSignal.timeout ??= () => new AbortController().signal;
+
 describe('fetchOsmWays', () => {
   beforeEach(() => {
     clearOverpassCache();
     global.fetch = jest.fn();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
   });
 
   it('posts an Overpass query for the bbox and returns parsed ways', async () => {
@@ -35,8 +38,8 @@ describe('fetchOsmWays', () => {
     const [, init] = (global.fetch as jest.Mock).mock.calls[0];
     expect(init.method).toBe('POST');
     const query = decodeURIComponent(init.body.replace('data=', ''));
-    expect(query).toContain('out geom;');
-    expect(query).toContain('highway');
+    expect(query).toContain('out geom');
+    expect(query).not.toContain('motorway');
   });
 
   it('drops nodes and ways lacking geometry', async () => {
@@ -60,9 +63,35 @@ describe('fetchOsmWays', () => {
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('throws on a non-OK response', async () => {
-    (global.fetch as jest.Mock).mockResolvedValue({ ok: false, status: 504 });
+  it('falls back to the public server when the configured one fails', async () => {
+    jest.resetModules();
+    process.env.OVERPASS_URL = 'https://self-hosted.example/api/interpreter';
+    const overpass = await import('./overpass');
+    (global.fetch as jest.Mock)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ ok: true, json: async () => ({ elements: [WAY_ELEMENT] }) });
 
-    await expect(fetchOsmWays(BBOX)).rejects.toThrow('HTTP 504');
+    await expect(overpass.fetchOsmWays(BBOX)).resolves.toHaveLength(1);
+    expect((global.fetch as jest.Mock).mock.calls.map(([url]) => new URL(url).host)).toEqual([
+      'self-hosted.example',
+      'overpass-api.de',
+    ]);
+    delete process.env.OVERPASS_URL;
+  });
+
+  it('reports road data as unavailable when every server fails, and does not cache the failure', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({ ok: false, status: 504 });
+    await expect(fetchOsmWays(BBOX)).rejects.toThrow('Road data is unavailable');
+
+    mockOk([WAY_ELEMENT]);
+    await expect(fetchOsmWays(BBOX)).resolves.toHaveLength(1);
+  });
+
+  it('rejects partial results from a query that timed out server-side', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ elements: [WAY_ELEMENT], remark: 'runtime error: Query timed out' }),
+    });
+    await expect(fetchOsmWays(BBOX)).rejects.toThrow('Road data is unavailable');
   });
 });
