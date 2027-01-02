@@ -72,6 +72,9 @@ describe('RoadNetwork', () => {
 
     const back = network.findPath(to, from, used);
     expect(back.some((arc) => used[edgeOf(arc)])).toBe(false);
+
+    const allowedRepeat = network.findPath(to, from, used, 1.15);
+    expect(allowedRepeat.some((arc) => used[edgeOf(arc)])).toBe(true);
   });
 
   it('never rides the wrong way down a one-way street', () => {

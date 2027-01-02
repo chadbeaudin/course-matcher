@@ -33,13 +33,15 @@ const ROUNDS_PER_DIRECTION = 1500;
 const SEARCH_BUDGET_MS = 12000;
 const PROGRESS_INTERVAL_MS = 150;
 const INITIAL_WAYPOINTS = 4;
-const MAX_WAYPOINTS = 12;
+const MAX_WAYPOINTS = 16;
 const SUMMIT_OR_VALLEY_CHANCE = 0.4;
 const SUMMIT_OR_VALLEY_SAMPLES = 5;
 const START_TEMPERATURE = 0.25;
 const END_TEMPERATURE = 0.005;
-// Riding up a road, turning around and coming straight back only makes sense for a real climb.
-const MIN_OUT_AND_BACK_KM = 3;
+// Keep out-and-back climbs of at least 1 km; shorter stubs are usually just waypoint detours.
+const MIN_OUT_AND_BACK_KM = 1;
+// Gentle tie-breaker so climbs and loops can be repeated freely to match the elevation profile.
+const LOOP_REUSE_COST_FACTOR = 1.15;
 // Options sharing more road than this aren't a real choice.
 const MAX_SHARED_ROAD = 0.6;
 
@@ -47,10 +49,10 @@ const ERROR_WEIGHTS = {
   // Coming up short doesn't deliver the workout; running long is easy to live with.
   tooShort: 5,
   tooLong: 4,
-  climbing: 2,
-  steepness: 1,
-  shape: 1,
-  repeatedRoad: 1.5,
+  climbing: 2.5,
+  steepness: 1.5,
+  shape: 2.5,
+  repeatedRoad: 0.15,
   roadCost: 0.4,
   turnsPerKm: 0.3,
 };
@@ -337,7 +339,7 @@ class LoopSearch {
       const arcs = otherLegs[i];
       for (let j = 0; j < arcs.length; j++) usedEdges[edgeOf(arcs[j])] = 1;
     }
-    const path = this.network.findPath(stops[leg], stops[leg + 1], usedEdges);
+    const path = this.network.findPath(stops[leg], stops[leg + 1], usedEdges, LOOP_REUSE_COST_FACTOR);
     for (let i = 0; i < otherLegs.length; i++) {
       const arcs = otherLegs[i];
       for (let j = 0; j < arcs.length; j++) usedEdges[edgeOf(arcs[j])] = 0;
@@ -363,12 +365,18 @@ class LoopSearch {
       waypoints.splice(leg, 0, this.nearby(this.random() < 0.5 ? stops[leg] : stops[leg + 1], fraction));
       legs.splice(leg, 1, [], []);
       reroute(leg, 2);
-    } else if (choice < 0.2 && waypoints.length > 2) {
+    } else if (choice < 0.18 && waypoints.length >= 2 && waypoints.length + 2 <= MAX_WAYPOINTS) {
+      // Repeat an existing two-waypoint stretch as a lap to build matching climbs or profile shape.
+      const idx = Math.floor(this.random() * (waypoints.length - 1));
+      waypoints.splice(idx + 2, 0, waypoints[idx], waypoints[idx + 1]);
+      legs.splice(idx + 2, 0, [], []);
+      reroute(idx + 2, 3);
+    } else if (choice < 0.28 && waypoints.length > 2) {
       const dropped = Math.floor(this.random() * waypoints.length);
       waypoints.splice(dropped, 1);
       legs.splice(dropped, 2, []);
       reroute(dropped, 1);
-    } else if (choice < 0.23) {
+    } else if (choice < 0.31) {
       waypoints.reverse();
       legs.fill([]);
       reroute(0, legs.length);

@@ -149,4 +149,13 @@ describe('generateCandidateRoutes', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
   }, 30000);
+
+  it('climbs a lone local ridge repeatedly to match a hilly race profile', async () => {
+    // Only one ridge near the north edge; looping over it multiple times is the only way to hit 300 m of gain.
+    const loneHill = ({ lat }: { lat: number }) => (lat > 40.07 ? 1500 + 120 * Math.sin(((lat - 40.07) / 0.03) * Math.PI) : 1500);
+    mockTerrain.mockResolvedValue(loneHill);
+    const [best] = await generate({ raceProfile: race(75) });
+    expect(best.matchedElevationGainM).toBeGreaterThan(220);
+    expect(best.match.climbing).toBeGreaterThan(70);
+  }, 60000);
 });
