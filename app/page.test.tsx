@@ -171,6 +171,29 @@ describe('planning a ride', () => {
     expect(await screen.findByText(/like sample race/)).toBeInTheDocument();
   });
 
+  it('opens the route name dialog and shows the RideWithGPS route link after OAuth return', async () => {
+    mockRequestRoutes.mockResolvedValue([route()]);
+    const { unmount } = render(<Home />);
+    uploadRace();
+    await screen.findByText('sample race');
+    fireEvent.click(screen.getByText('map'));
+    fireEvent.click(screen.getByRole('button', { name: 'Find matching routes' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send to RideWithGPS' }));
+    unmount();
+
+    localStorage.setItem('rwgps_settings', JSON.stringify({ accessToken: 'tok-123' }));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ routeId: 42, routeUrl: 'https://ridewithgps.com/routes/42' }),
+    });
+
+    render(<Home />);
+    expect(await screen.findByText('Name your route')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const link = await screen.findByRole('link', { name: 'View route' });
+    expect(link).toHaveAttribute('href', 'https://ridewithgps.com/routes/42');
+  });
+
   it('explains each road option and requests routes with the chosen one', async () => {
     mockRequestRoutes.mockResolvedValue([route()]);
     render(<Home />);
