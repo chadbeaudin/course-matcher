@@ -104,7 +104,7 @@ describe('planning a ride', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Download GPX' }));
 
-    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe('sample race match.gpx');
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe('Training route for sample race.gpx');
   });
 
   it('asks for different routes with a new seed', async () => {
@@ -189,6 +189,7 @@ describe('planning a ride', () => {
 
     render(<Home />);
     expect(await screen.findByText('Name your route')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Training route for sample race')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     const link = await screen.findByRole('link', { name: 'View route' });
     expect(link).toHaveAttribute('href', 'https://ridewithgps.com/routes/42');
