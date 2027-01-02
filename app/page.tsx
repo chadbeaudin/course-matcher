@@ -63,8 +63,9 @@ export default function Home() {
   const [chartPoint, setChartPoint] = useState<LatLon | null>(null);
   const [mapPoint, setMapPoint] = useState<LatLon | null>(null);
 
+  const defaultRouteName = race ? `Training route for ${race.name}` : '';
   const selected = candidates?.[selectedIndex] ?? null;
-  const rwgps = useRwgpsExport({ points: selected?.points ?? null, defaultName: race ? `${race.name} match` : '' });
+  const rwgps = useRwgpsExport({ points: selected?.points ?? null, defaultName: defaultRouteName });
   const { resumeIfConnected } = rwgps;
 
   useEffect(() => {
@@ -149,11 +150,12 @@ export default function Home() {
 
   function downloadSelected() {
     if (!selected || !race) return;
-    const name = `${race.name} match`;
-    const url = URL.createObjectURL(new Blob([buildGpxCourse(selected.points, name)], { type: 'application/gpx+xml' }));
+    const url = URL.createObjectURL(
+      new Blob([buildGpxCourse(selected.points, defaultRouteName)], { type: 'application/gpx+xml' })
+    );
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${name}.gpx`;
+    link.download = `${defaultRouteName}.gpx`;
     link.click();
     URL.revokeObjectURL(url);
   }
