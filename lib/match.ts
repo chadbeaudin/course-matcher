@@ -146,7 +146,6 @@ export function scoreMatch(errors: MatchErrors): MatchScore {
   const climbing = percent(errors.climbing);
   const steepness = percent(errors.steepness);
   const shape = percent(errors.shape);
-  // Where the hills fall matters least: the same climbs in another order are still good training.
-  const overall = Math.round(distance * 0.3 + climbing * 0.3 + steepness * 0.25 + shape * 0.15);
+  const overall = Math.round(distance * 0.25 + climbing * 0.25 + steepness * 0.2 + shape * 0.3);
   return { overall, distance, climbing, steepness, shape };
 }

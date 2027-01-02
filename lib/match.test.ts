@@ -65,4 +65,10 @@ describe('compareRides', () => {
   it('stays finite for a completely flat race', () => {
     expect(scoreMatch(compareRides(ride(() => 0), ride(() => 0))).overall).toBe(100);
   });
+
+  it('weights elevation profile placement heavily in overall score', () => {
+    const perfectProfile = scoreMatch({ distance: 0, climbing: 0, steepness: 0, shape: 0 }).overall;
+    const wrongProfile = scoreMatch({ distance: 0, climbing: 0, steepness: 0, shape: 1 }).overall;
+    expect(perfectProfile - wrongProfile).toBe(30);
+  });
 });

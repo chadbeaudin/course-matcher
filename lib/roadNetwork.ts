@@ -263,7 +263,7 @@ export class RoadNetwork {
     return best;
   }
 
-  findPath(from: number, to: number, usedEdges?: Uint8Array): Arc[] {
+  findPath(from: number, to: number, usedEdges?: Uint8Array, reuseFactor = REUSE_COST_FACTOR): Arc[] {
     const searchId = ++this.searchId;
     const { x, y, bestCost, arrivedBy, seenIn, arcs, arcOffsets, arcHeads, arcCosts, headings, queue } = this;
     queue.clear();
@@ -298,7 +298,7 @@ export class RoadNetwork {
         const leaving = arc * 2;
         const turning = hasArriving && arrX * headings[leaving] + arrY * headings[leaving + 1] < STRAIGHT_ON_ALIGNMENT;
         const cost =
-          costSoFar + (reused ? arcCosts[i] * REUSE_COST_FACTOR : arcCosts[i]) + (turning ? TURN_COST_KM : 0);
+          costSoFar + (reused ? arcCosts[i] * reuseFactor : arcCosts[i]) + (turning ? TURN_COST_KM : 0);
         if (seenIn[next] === searchId && cost >= bestCost[next]) continue;
         seenIn[next] = searchId;
         bestCost[next] = cost;
