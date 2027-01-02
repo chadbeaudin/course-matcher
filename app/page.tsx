@@ -65,6 +65,7 @@ export default function Home() {
 
   const selected = candidates?.[selectedIndex] ?? null;
   const rwgps = useRwgpsExport({ points: selected?.points ?? null, defaultName: race ? `${race.name} match` : '' });
+  const { resumeIfConnected } = rwgps;
 
   useEffect(() => {
     // Hydrate browser-only preferences and one-time session after SSR so server and initial client HTML match.
@@ -82,9 +83,10 @@ export default function Home() {
       setRace(session.race);
       setCandidates(session.candidates);
       setSelectedIndex(session.selectedIndex);
+      resumeIfConnected();
     }
     return () => request.current?.abort();
-  }, []);
+  }, [resumeIfConnected]);
 
   useEffect(() => {
     // Connecting leaves this page, so keep the results to come back to.

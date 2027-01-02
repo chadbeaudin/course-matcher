@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import type { TrackPoint } from '@/lib/gpx';
 import RouteNameDialog from './RouteNameDialog';
 import RwgpsConnectDialog from './RwgpsConnectDialog';
@@ -42,8 +42,13 @@ export function useRwgpsExport({ points, defaultName }: { points: TrackPoint[] |
     }
   }
 
+  const resumeIfConnected = useCallback(() => {
+    if (readStoredAccessToken()) setStep('name');
+  }, []);
+
   return {
     start: () => setStep(accessToken ? 'name' : 'connect'),
+    resumeIfConnected,
     isSending: step === 'sending',
     isConnecting: step === 'connect',
     error,
